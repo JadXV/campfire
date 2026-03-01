@@ -4,6 +4,7 @@ import math
 import random
 import time
 import os
+import asyncio
 
 pygame.init()
 pygame.mixer.init()
@@ -44,7 +45,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 music_volume = 0.5
 
-_tw_path = os.path.join(BASE_DIR, "assets", "typewriter.wav")
+_tw_path = os.path.join(BASE_DIR, "assets", "typewriter.ogg")
 typewriter_sfx = None
 if os.path.exists(_tw_path):
     typewriter_sfx = pygame.mixer.Sound(_tw_path)
@@ -3175,10 +3176,10 @@ class UpgradeTable:
 vignette = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
 
 
-def main_menu():
+async def main_menu():
     global music_volume
 
-    menu_music = os.path.join(BASE_DIR, "assets", "menusong.mp3")
+    menu_music = os.path.join(BASE_DIR, "assets", "menusong.ogg")
     if os.path.exists(menu_music):
         pygame.mixer.music.load(menu_music)
         pygame.mixer.music.set_volume(music_volume)
@@ -3244,6 +3245,7 @@ def main_menu():
                                 screen.blit(fade_s, (0, 0))
                                 pygame.display.flip()
                                 clock.tick(FPS)
+                                await asyncio.sleep(0)
                             return "start"
                         elif choice == "Options":
                             show_options = True
@@ -3401,9 +3403,10 @@ def main_menu():
 
         pygame.display.flip()
         clock.tick(FPS)
+        await asyncio.sleep(0)
 
 
-def wakeup_scene():
+async def wakeup_scene():
     prompt_font = pygame.font.SysFont("consolas", 16)
     hint_font = pygame.font.SysFont("consolas", 13)
     room_font = pygame.font.SysFont("georgia", 28)
@@ -3607,9 +3610,10 @@ def wakeup_scene():
 
         pygame.display.flip()
         clock.tick(FPS)
+        await asyncio.sleep(0)
 
 
-def death_screen():
+async def death_screen():
     """Overlay death screen. Returns 'respawn' or 'menu'."""
     bg = screen.copy()
 
@@ -3700,15 +3704,16 @@ def death_screen():
 
         pygame.display.flip()
         clock.tick(FPS)
+        await asyncio.sleep(0)
 
 
-def play_game(debug=False):
+async def play_game(debug=False):
     global music_volume
 
     if custom_cursor:
         pygame.mouse.set_visible(False)
 
-    game_music = os.path.join(BASE_DIR, "assets", "villagesong.mp3")
+    game_music = os.path.join(BASE_DIR, "assets", "villagesong.ogg")
     if os.path.exists(game_music):
         pygame.mixer.music.load(game_music)
         pygame.mixer.music.set_volume(music_volume)
@@ -3821,7 +3826,7 @@ def play_game(debug=False):
         cave_bullets.clear()
         particles.clear()
 
-        fight_music = os.path.join(BASE_DIR, "assets", "firstfight.mp3")
+        fight_music = os.path.join(BASE_DIR, "assets", "firstfight.ogg")
         if os.path.exists(fight_music):
             pygame.mixer.music.load(fight_music)
             pygame.mixer.music.set_volume(music_volume)
@@ -3838,7 +3843,7 @@ def play_game(debug=False):
         cave_wave_timer = 120
         player.world_x = float(CAVE_WIDTH // 2)
         player.y = GROUND_Y - player.H
-        fight_music = os.path.join(BASE_DIR, "assets", "firstfight.mp3")
+        fight_music = os.path.join(BASE_DIR, "assets", "firstfight.ogg")
         if os.path.exists(fight_music):
             pygame.mixer.music.load(fight_music)
             pygame.mixer.music.set_volume(music_volume)
@@ -4296,7 +4301,7 @@ def play_game(debug=False):
                     upgrade_table = None
 
                     if cave_depth == 6:
-                        agartha_ending()
+                        await agartha_ending()
                         return "menu"
 
                     if cave_depth in (3, 5, 8):
@@ -4312,8 +4317,8 @@ def play_game(debug=False):
         particles.update()
 
         if player.dead:
-            pygame.time.wait(600)
-            result = death_screen()
+            await asyncio.sleep(0.6)
+            result = await death_screen()
             if result == "respawn":
                 player.dead = False
                 player.health = player.max_health
@@ -4475,13 +4480,14 @@ def play_game(debug=False):
 
         pygame.display.flip()
         clock.tick(FPS)
+        await asyncio.sleep(0)
 
     pygame.mouse.set_visible(True)
     pygame.quit()
     sys.exit()
 
 
-def agartha_ending():
+async def agartha_ending():
     """The Agartha ending sequence — triggered after clearing depth 5."""
     _clock = pygame.time.Clock()
 
@@ -4494,7 +4500,7 @@ def agartha_ending():
             break
 
     squeak_sound = None
-    _sq = os.path.join(BASE_DIR, "assets", "typewriter.wav")
+    _sq = os.path.join(BASE_DIR, "assets", "typewriter.ogg")
     if os.path.exists(_sq):
         try:
             squeak_sound = pygame.mixer.Sound(_sq)
@@ -4503,8 +4509,8 @@ def agartha_ending():
             pass
 
     pygame.mixer.music.fadeout(600)
-    _ag_music = os.path.join(BASE_DIR, "assets", "agartha.mp3")
-    pygame.time.wait(300)
+    _ag_music = os.path.join(BASE_DIR, "assets", "agartha.ogg")
+    await asyncio.sleep(0.3)
     if os.path.exists(_ag_music):
         pygame.mixer.music.load(_ag_music)
         pygame.mixer.music.set_volume(music_volume)
@@ -4618,6 +4624,7 @@ def agartha_ending():
 
         pygame.display.flip()
         _clock.tick(FPS)
+        await asyncio.sleep(0)
 
     _draw_green_world(1.0)
     pygame.display.flip()
@@ -4632,6 +4639,7 @@ def agartha_ending():
         screen.blit(_fs2, (0, 0))
         pygame.display.flip()
         _clock.tick(FPS)
+        await asyncio.sleep(0)
 
     screen.fill((0, 0, 0))
     pygame.display.flip()
@@ -4640,6 +4648,7 @@ def agartha_ending():
             if _ev.type == pygame.QUIT:
                 pygame.quit(); sys.exit()
         _clock.tick(FPS)
+        await asyncio.sleep(0)
 
     _wall_c  = (42, 40, 52)
     _floor_c = (30, 28, 35)
@@ -4709,6 +4718,7 @@ def agartha_ending():
         screen.blit(_sf_in, (0, 0))
         pygame.display.flip()
         _clock.tick(FPS)
+        await asyncio.sleep(0)
 
     for _hi in range(220):
         for _ev in pygame.event.get():
@@ -4724,6 +4734,7 @@ def agartha_ending():
         screen.blit(_dt_c, (_px_beside - _dream_surf.get_width() // 2, _pscr.top - 32))
         pygame.display.flip()
         _clock.tick(FPS)
+        await asyncio.sleep(0)
 
     pygame.mixer.music.fadeout(2200)
     for _fo in range(110):
@@ -4744,20 +4755,21 @@ def agartha_ending():
         screen.blit(_sf_o, (0, 0))
         pygame.display.flip()
         _clock.tick(FPS)
+        await asyncio.sleep(0)
 
     screen.fill((0, 0, 0))
     pygame.display.flip()
-    pygame.time.wait(500)
+    await asyncio.sleep(0.5)
 
 
-def main():
+async def main():
     debug = "--debug" in sys.argv
     while True:
-        action = main_menu()
+        action = await main_menu()
         if action == "start":
             if not debug:
-                wakeup_scene()
-            result = play_game(debug=debug)
+                await wakeup_scene()
+            result = await play_game(debug=debug)
             debug = False
         elif action == "quit":
             break
@@ -4767,4 +4779,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
