@@ -5,6 +5,9 @@ import random
 import time
 import os
 import asyncio
+import platform
+
+_IS_WEB = sys.platform in ("emscripten", "wasi") or "wasm" in platform.machine().lower()
 
 pygame.init()
 pygame.mixer.init()
@@ -44,6 +47,101 @@ clock = pygame.time.Clock()
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 music_volume = 0.5
+
+# --- Cached fonts (SysFont is very expensive on web/WASM) ---
+_font_cache = {}
+
+def _get_font(name, size, bold=False):
+    key = (name, size, bold)
+    if key not in _font_cache:
+        _font_cache[key] = pygame.font.SysFont(name, size, bold=bold)
+    return _font_cache[key]
+
+# --- Music interaction gate for browsers ---
+_music_pending = None   # (path, volume, loops) waiting for first user event
+_music_started = not _IS_WEB  # native: play immediately; web: wait for interaction
+
+def _do_play_music(path, volume, loops=-1):
+    pygame.mixer.music.load(path)
+    pygame.mixer.music.set_volume(volume)
+    pygame.mixer.music.play(loops)
+
+def queue_music(path, volume, loops=-1):
+    """Queue music; on web it won't play until first user interaction."""
+    global _music_pending
+    if _music_started:
+        _do_play_music(path, volume, loops)
+    else:
+        _music_pending = (path, volume, loops)
+
+def pump_music(events=None):
+    """Call once per frame. On web, starts queued music after first key/click."""
+    global _music_pending, _music_started
+    if _music_started:
+        return
+    if _music_pending is None:
+        return
+    if events:
+        for ev in events:
+            if ev.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN, pygame.FINGERDOWN):
+                _music_started = True
+                path, volume, loops = _music_pending
+                _music_pending = None
+                _do_play_music(path, volume, loops)
+                return
+
+# --- Pre-allocated reusable surfaces to avoid per-frame allocation ---
+_surf_cache = {}
+def _get_surf(w, h, alpha=True):
+    key = (w, h, alpha)
+    if key not in _surf_cache:
+        if alpha:
+            _surf_cache[key] = pygame.Surface((w, h), pygame.SRCALPHA)
+        else:
+            _surf_cache[key] = pygame.Surface((w, h))
+    s = _surf_cache[key]
+    s.fill((0, 0, 0, 0) if alpha else (0, 0, 0))
+    return s
+
+# Max particles (throttle on web)
+MAX_PARTICLES = 80 if _IS_WEB else 300
+
+# Cached dialogue box background (800x140, used by NPC/GateGuard/VillagerNPC every frame during dialogue)
+_dialogue_box = pygame.Surface((800, 140), pygame.SRCALPHA)
+pygame.draw.rect(_dialogue_box, (10, 10, 16, 240), (0, 0, 800, 140), border_radius=10)
+pygame.draw.rect(_dialogue_box, (50, 45, 40, 200), (0, 0, 800, 140), 2, border_radius=10)
+
+# Cached fog overlays per depth (avoid WIDTH×HEIGHT SRCALPHA alloc each frame)
+_fog_cache = {}
+def _get_fog(depth):
+    if depth not in _fog_cache:
+        fa = min(80, depth * 9)
+        if fa > 0:
+            s = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            s.fill((0, 0, 0, fa))
+            _fog_cache[depth] = s
+        else:
+            _fog_cache[depth] = None
+    return _fog_cache[depth]
+
+# Cached cobweb surfaces keyed by (depth, index) — deterministic per seed
+_web_cache = {}
+
+# Cached drip surface (tiny 4×4 circle reused with varying alpha via set_alpha)
+_drip_surf = pygame.Surface((4, 4), pygame.SRCALPHA)
+pygame.draw.circle(_drip_surf, (130, 160, 180, 255), (2, 2), 2)
+
+# Cached 60×60 golden glow for dropped items / landed spears
+_gold_glow = pygame.Surface((60, 60), pygame.SRCALPHA)
+pygame.draw.circle(_gold_glow, (255, 200, 80, 255), (30, 30), 30)
+
+# Cached spear trail surface (20×6 orange)
+_trail_surf = pygame.Surface((20, 6), pygame.SRCALPHA)
+_trail_surf.fill((255, 120, 40, 60))
+
+# Cached hotbar selection glow
+_hotbar_glow = pygame.Surface((56, 56), pygame.SRCALPHA)
+pygame.draw.rect(_hotbar_glow, (255, 60, 60, 30), (0, 0, 56, 56), border_radius=6)
 
 _tw_path = os.path.join(BASE_DIR, "assets", "typewriter.ogg")
 typewriter_sfx = None
@@ -152,7 +250,8 @@ class ParticleSystem:
         self.particles: list[Particle] = []
 
     def add(self, p: Particle):
-        self.particles.append(p)
+        if len(self.particles) < MAX_PARTICLES:
+            self.particles.append(p)
 
     def update(self):
         self.particles = [p for p in self.particles if p.update()]
@@ -255,6 +354,22 @@ class Village:
         home = self.buildings[0]
         self.home_door_world_x = world_x + home["x"] + home["w"] // 2
 
+        # Cache fonts and glow surfaces to avoid expensive per-frame allocations
+        self._sign_font = _get_font("consolas", 13, bold=True)
+        self._sign_text = self._sign_font.render("Ashen Hollow", True, (140, 120, 90))
+        self._label_font = _get_font("consolas", 11)
+        self._label_text = self._label_font.render("Your House", True, (140, 130, 110))
+        _ww, _wh = 24, 20
+        self._glow_s = pygame.Surface((_ww, _wh), pygame.SRCALPHA)
+        self._glow_s.fill((140, 110, 40, 90))
+        self._glow_s2 = pygame.Surface((_ww, _wh), pygame.SRCALPHA)
+        self._glow_s2.fill((140, 110, 40, 70))
+        self._glow_s3 = pygame.Surface((_ww, _wh), pygame.SRCALPHA)
+        self._glow_s3.fill((120, 95, 35, 60))
+        _gr = 30
+        self._glow_out = pygame.Surface((_gr * 2, _gr * 2), pygame.SRCALPHA)
+        pygame.draw.circle(self._glow_out, (180, 140, 50, 15), (_gr, _gr), _gr)
+
     def draw(self, surf, cam_x):
         base_sx = self.world_x - cam_x
         if base_sx + self.total_w < -50 or base_sx > WIDTH + 50:
@@ -264,8 +379,7 @@ class Village:
         sign_x = first_bx - 80
         if -100 < sign_x < WIDTH + 100:
             pygame.draw.line(surf, (70, 55, 40), (sign_x, GROUND_Y), (sign_x, GROUND_Y - 60), 3)
-            sign_font = pygame.font.SysFont("consolas", 13, bold=True)
-            sign_text = sign_font.render("Ashen Hollow", True, (140, 120, 90))
+            sign_text = self._sign_text
             s_pad = 12
             s_w = sign_text.get_width() + s_pad * 2
             s_h = 24
@@ -305,43 +419,34 @@ class Village:
             pygame.draw.circle(surf, (130, 110, 80), (dx + dw - 7, dy + dh // 2), 3)
 
             if b["is_home"]:
-                label_font = pygame.font.SysFont("consolas", 11)
-                label = label_font.render("Your House", True, (140, 130, 110))
+                label = self._label_text
                 surf.blit(label, (bx + bw // 2 - label.get_width() // 2, by - roof_h - 16))
 
             ww, wh = 24, 20
             if bh > 100:
                 wx, wy = bx + 16, by + 30
                 pygame.draw.rect(surf, (35, 35, 50), (wx, wy, ww, wh))
-                glow_s = pygame.Surface((ww, wh), pygame.SRCALPHA)
-                glow_s.fill((140, 110, 40, 90))
-                surf.blit(glow_s, (wx, wy))
+                surf.blit(self._glow_s, (wx, wy))
                 pygame.draw.rect(surf, (90, 80, 60), (wx, wy, ww, wh), 1)
                 pygame.draw.line(surf, (90, 80, 60), (wx + ww // 2, wy), (wx + ww // 2, wy + wh), 1)
                 pygame.draw.line(surf, (90, 80, 60), (wx, wy + wh // 2), (wx + ww, wy + wh // 2), 1)
 
                 wx2 = bx + bw - 16 - ww
                 pygame.draw.rect(surf, (35, 35, 50), (wx2, wy, ww, wh))
-                glow_s2 = pygame.Surface((ww, wh), pygame.SRCALPHA)
-                glow_s2.fill((140, 110, 40, 70))
-                surf.blit(glow_s2, (wx2, wy))
+                surf.blit(self._glow_s2, (wx2, wy))
                 pygame.draw.rect(surf, (90, 80, 60), (wx2, wy, ww, wh), 1)
                 pygame.draw.line(surf, (90, 80, 60), (wx2 + ww // 2, wy), (wx2 + ww // 2, wy + wh), 1)
                 pygame.draw.line(surf, (90, 80, 60), (wx2, wy + wh // 2), (wx2 + ww, wy + wh // 2), 1)
 
                 glow_r = 30
-                glow_out = pygame.Surface((glow_r * 2, glow_r * 2), pygame.SRCALPHA)
-                pygame.draw.circle(glow_out, (180, 140, 50, 15), (glow_r, glow_r), glow_r)
-                surf.blit(glow_out, (wx + ww // 2 - glow_r, wy + wh // 2 - glow_r))
-                surf.blit(glow_out, (wx2 + ww // 2 - glow_r, wy + wh // 2 - glow_r))
+                surf.blit(self._glow_out, (wx + ww // 2 - glow_r, wy + wh // 2 - glow_r))
+                surf.blit(self._glow_out, (wx2 + ww // 2 - glow_r, wy + wh // 2 - glow_r))
 
             if bh > 180:
                 wy2 = by + 80
                 wx3 = bx + bw // 2 - ww // 2
                 pygame.draw.rect(surf, (35, 35, 50), (wx3, wy2, ww, wh))
-                glow_s3 = pygame.Surface((ww, wh), pygame.SRCALPHA)
-                glow_s3.fill((120, 95, 35, 60))
-                surf.blit(glow_s3, (wx3, wy2))
+                surf.blit(self._glow_s3, (wx3, wy2))
                 pygame.draw.rect(surf, (90, 80, 60), (wx3, wy2, ww, wh), 1)
                 pygame.draw.line(surf, (90, 80, 60), (wx3 + ww // 2, wy2), (wx3 + ww // 2, wy2 + wh), 1)
                 pygame.draw.line(surf, (90, 80, 60), (wx3, wy2 + wh // 2), (wx3 + ww, wy2 + wh // 2), 1)
@@ -447,19 +552,23 @@ class DroppedItem:
                 pygame.draw.polygon(surf, (75, 55, 35), [
                     (ax, ay), (ax - 4, ay - 3), (ax - 4, ay + 3)])
 
-        glow = pygame.Surface((60, 60), pygame.SRCALPHA)
         a = int(25 + 18 * math.sin(self.timer * 0.07))
-        pygame.draw.circle(glow, (255, 200, 80, a), (30, 30), 30)
-        surf.blit(glow, (sx - 30, y - 30))
+        _gold_glow.set_alpha(a)
+        surf.blit(_gold_glow, (sx - 30, y - 30))
 
-        font = pygame.font.SysFont("consolas", 13, bold=True)
-        label = font.render(f"[E] {self.item_type.capitalize()}", True, (220, 200, 140))
+    def draw_label(self, surf):
+        """Draw pickup label — call only when player is nearby."""
+        sx = int(self.screen_x)
+        bob = math.sin(self.timer * 0.06) * 4
+        y = int(self.y + bob)
+        font = _get_font("consolas", 13, bold=True)
+        label = font.render(f"[E] Pick Up  {self.item_type.capitalize()}", True, (220, 200, 140))
         pulse = int(180 + 50 * math.sin(self.timer * 0.06))
         label.set_alpha(pulse)
         surf.blit(label, (sx - label.get_width() // 2, y - 28))
 
     def near_player(self, player_screen_x, player_w):
-        return abs(self.screen_x + 0 - (player_screen_x + player_w // 2)) < 45
+        return abs(self.screen_x + 0 - (player_screen_x + player_w // 2)) < 100
 
 
 class ThrownSpear:
@@ -509,15 +618,9 @@ class ThrownSpear:
             pygame.draw.polygon(surf, (200, 60, 60),
                                 [(sx + 15 + 5, y - 8 - 3), (sx + 15, y - 8 - 6), (sx + 15 - 3, y - 8)])
             self.timer += 1
-            font = pygame.font.SysFont("consolas", 13, bold=True)
-            label = font.render("[E] Pick Up Spear", True, (220, 200, 140))
-            pulse = int(180 + 50 * math.sin(self.timer * 0.06))
-            label.set_alpha(pulse)
-            surf.blit(label, (sx - label.get_width() // 2, y - 28))
-            glow = pygame.Surface((60, 60), pygame.SRCALPHA)
             a = int(20 + 15 * math.sin(self.timer * 0.07))
-            pygame.draw.circle(glow, (255, 200, 80, a), (30, 30), 30)
-            surf.blit(glow, (sx - 30, y - 30))
+            _gold_glow.set_alpha(a)
+            surf.blit(_gold_glow, (sx - 30, y - 30))
         else:
             angle = math.atan2(self.vy, self.vx)
             length = 28
@@ -535,9 +638,7 @@ class ThrownSpear:
                 (int(x2 - px_v), int(y2 - py_v)),
                 (int(x2 + px_v), int(y2 + py_v))
             ])
-            trail_surf = pygame.Surface((20, 6), pygame.SRCALPHA)
-            trail_surf.fill((255, 120, 40, 60))
-            surf.blit(trail_surf, (int(x1) - 10, int(y1) - 3))
+            surf.blit(_trail_surf, (int(x1) - 10, int(y1) - 3))
 
     def get_hitbox(self):
         if self.landed:
@@ -548,7 +649,19 @@ class ThrownSpear:
         """For pickup after landing."""
         if not self.landed:
             return False
-        return abs(self.screen_x - (player_screen_x + player_w // 2)) < 45
+        return abs(self.screen_x - (player_screen_x + player_w // 2)) < 100
+
+    def draw_label(self, surf):
+        """Draw pickup label when player is nearby."""
+        if not self.landed:
+            return
+        sx  = int(self.screen_x)
+        y   = int(self.y)
+        font  = _get_font("consolas", 13, bold=True)
+        label = font.render("[E] Pick Up Spear", True, (220, 200, 140))
+        pulse = int(180 + 50 * math.sin(self.timer * 0.06))
+        label.set_alpha(pulse)
+        surf.blit(label, (sx - label.get_width() // 2, y - 28))
 
 
 class GateGuard:
@@ -585,6 +698,7 @@ class GateGuard:
         self.chase_speed = 3.0
         self.chase_dialogue_done = False
         self.auto_enter_timer = 0
+        self.talk_cooldown = 0
 
     def update(self, cam_x, player_screen_x, player_w, player_obj=None):
         self.screen_x = self.world_x - cam_x
@@ -593,6 +707,8 @@ class GateGuard:
 
         if self.hit_flash > 0:
             self.hit_flash -= 1
+        if self.talk_cooldown > 0:
+            self.talk_cooldown -= 1
 
         if player_obj is not None:
             if player_obj.world_x < self.world_x:
@@ -615,6 +731,8 @@ class GateGuard:
         if not self.in_range:
             return
         if self.chasing:
+            return
+        if self.talk_cooldown > 0:
             return
 
         if "spear" not in player_obj.inventory:
@@ -652,6 +770,7 @@ class GateGuard:
                 if self.dialogue_index >= len(self.dialogue):
                     self.dialogue_finished = True
                     self.talking = False
+                    self.talk_cooldown = 60
                     if "spear" in player_obj.inventory:
                         self.player_allowed = True
                         self.chase_dialogue_done = False
@@ -707,12 +826,13 @@ class GateGuard:
         pygame.draw.line(surf, (60, 65, 78), (cx - 5, int(body_y + 46)), (cx - 6, int(body_y + 56)), 4)
         pygame.draw.line(surf, (60, 65, 78), (cx + 5, int(body_y + 46)), (cx + 6, int(body_y + 56)), 4)
 
-        shadow_s = pygame.Surface((32, 6), pygame.SRCALPHA)
-        pygame.draw.ellipse(shadow_s, (0, 0, 0, 50), (0, 0, 32, 6))
-        surf.blit(shadow_s, (cx - 16, GROUND_Y - 2))
+        if not hasattr(NPC, '_shadow_s'):
+            NPC._shadow_s = pygame.Surface((32, 6), pygame.SRCALPHA)
+            pygame.draw.ellipse(NPC._shadow_s, (0, 0, 0, 50), (0, 0, 32, 6))
+        surf.blit(NPC._shadow_s, (cx - 16, GROUND_Y - 2))
 
         if self.in_range and not self.talking:
-            prompt_font = pygame.font.SysFont("consolas", 14, bold=True)
+            prompt_font = _get_font("consolas", 14, bold=True)
             prompt = prompt_font.render("[E] Talk", True, (200, 180, 120))
             pulse = int(180 + 40 * math.sin(pygame.time.get_ticks() * 0.005))
             prompt.set_alpha(pulse)
@@ -743,12 +863,9 @@ class GateGuard:
         box_x = WIDTH // 2 - box_w // 2
         box_y = HEIGHT - box_h - 10
 
-        box_surf = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
-        pygame.draw.rect(box_surf, (10, 10, 16, 240), (0, 0, box_w, box_h), border_radius=10)
-        pygame.draw.rect(box_surf, (50, 45, 40, 200), (0, 0, box_w, box_h), 2, border_radius=10)
-        surf.blit(box_surf, (box_x, box_y))
+        surf.blit(_dialogue_box, (box_x, box_y))
 
-        name_font = pygame.font.SysFont("consolas", 18, bold=True)
+        name_font = _get_font("consolas", 18, bold=True)
         if speaker == "You":
             name_color = (120, 160, 220)
         else:
@@ -758,7 +875,7 @@ class GateGuard:
 
         pygame.draw.line(surf, (40, 38, 32), (box_x + 18, box_y + 36), (box_x + box_w - 18, box_y + 36), 1)
 
-        text_font = pygame.font.SysFont("consolas", 15)
+        text_font = _get_font("consolas", 15)
         words = display_text.split(" ")
         lines = []
         current = ""
@@ -776,7 +893,7 @@ class GateGuard:
             line_render = text_font.render(line, True, (190, 185, 175))
             surf.blit(line_render, (box_x + 18, box_y + 46 + i * 20))
 
-        cont_font = pygame.font.SysFont("consolas", 13)
+        cont_font = _get_font("consolas", 13)
         blink = int(150 + 60 * math.sin(pygame.time.get_ticks() * 0.006))
         if self.tw_line_done:
             if self.dialogue_index < len(self.dialogue) - 1:
@@ -1303,7 +1420,7 @@ class Bug:
         if sx < -80 or sx > WIDTH + 80:
             return
 
-        s = self.style
+        s     = self.style
         flash = self.hit_flash > 0 and self.hit_flash % 2 == 0
 
         if self.dead:
@@ -1315,101 +1432,101 @@ class Bug:
             surf.blit(body_surf, (sx - 2, GROUND_Y - 6))
             return
 
-        y = int(self.y)
-        cx = sx + self.W // 2
-        cy = y + self.H // 2
+        y      = int(self.y)
+        bob    = int(math.sin(self.leg_phase * 2) * 2)
         body_c = (220, 220, 220) if flash else s["body"]
         shell_c = (220, 220, 220) if flash else s["shell"]
-        leg_c = s["leg"]
-        eye_c = s["eye"]
+        leg_c  = s["leg"]
+        eye_c  = s["eye"]
 
-        bob = math.sin(self.leg_phase * 2) * 1.5
+        # Pixel size scales with bug depth
+        px = max(2, int(3.5 * s["size"] / 2.5))
 
-        shadow_s = pygame.Surface((self.W, 5), pygame.SRCALPHA)
-        pygame.draw.ellipse(shadow_s, (0, 0, 0, 35), (0, 0, self.W, 5))
-        surf.blit(shadow_s, (sx, GROUND_Y - 2))
+        # Body/shell scanlines: (row, col_start, col_end) in px-unit grid (10W × 6H)
+        body_map  = [(0, 3, 7), (1, 1, 9), (2, 0, 10), (3, 0, 10), (4, 1, 9), (5, 2, 8)]
+        shell_map = [(1, 2, 8), (2, 1,  9), (3, 1,  9), (4, 2, 8)]
 
-        num_legs = 3
-        for i in range(num_legs):
-            phase_off = i * (math.pi * 2 / num_legs)
-            leg_swing = math.sin(self.leg_phase + phase_off) * 4
-            leg_y_off = math.cos(self.leg_phase + phase_off) * 1.5
+        ox = sx - 5 * px    # left edge of 10-column pixel grid
+        oy = y + bob
 
-            lx = sx + int(self.W * (i + 0.5) / num_legs)
-            base_y = int(cy + 2 + bob)
+        # Shadow
+        shad_w = 10 * px
+        if not hasattr(Bug, '_shad_cache'):
+            Bug._shad_cache = {}
+        if shad_w not in Bug._shad_cache:
+            ss = pygame.Surface((shad_w, 4), pygame.SRCALPHA)
+            pygame.draw.rect(ss, (0, 0, 0, 30), (0, 0, shad_w, 4))
+            Bug._shad_cache[shad_w] = ss
+        surf.blit(Bug._shad_cache[shad_w], (ox, GROUND_Y - 3))
 
-            foot_lx = lx - int(self.W * 0.35) + int(leg_swing)
-            foot_ly = int(base_y + self.H * 0.3 + leg_y_off)
-            pygame.draw.line(surf, leg_c, (lx, base_y), (foot_lx, foot_ly), 2)
-            pygame.draw.circle(surf, leg_c, (foot_lx, foot_ly), 1)
+        # Body pixels
+        for row, cs, ce in body_map:
+            pygame.draw.rect(surf, body_c, (ox + cs * px, oy + row * px, (ce - cs) * px, px))
 
-            foot_rx = lx + int(self.W * 0.35) - int(leg_swing)
-            foot_ry = int(base_y + self.H * 0.3 - leg_y_off)
-            pygame.draw.line(surf, leg_c, (lx, base_y), (foot_rx, foot_ry), 2)
-            pygame.draw.circle(surf, leg_c, (foot_rx, foot_ry), 1)
+        # Shell pixels (on top of body)
+        for row, cs, ce in shell_map:
+            pygame.draw.rect(surf, shell_c, (ox + cs * px, oy + row * px, (ce - cs) * px, px))
 
-        body_rect = (sx + 2, int(y + 4 + bob), self.W - 4, self.H - 4)
-        pygame.draw.ellipse(surf, body_c, body_rect)
+        # Shell segment dividers (dark vertical notches)
+        div_c = (max(0, shell_c[0]-25), max(0, shell_c[1]-25), max(0, shell_c[2]-25))
+        for col in [4, 6]:
+            for row in [1, 2, 3, 4]:
+                pygame.draw.rect(surf, div_c, (ox + col * px, oy + row * px, max(1, px // 2), px))
 
-        if self.depth == 1:
-            shell_r = (sx + 5, int(y + 5 + bob), self.W - 10, self.H - 8)
-            pygame.draw.ellipse(surf, shell_c, shell_r)
-            pygame.draw.ellipse(surf, (body_c[0] + 15, body_c[1] + 15, body_c[2] + 10), shell_r, 1)
-        elif self.depth == 2:
-            for seg in range(3):
-                seg_x = sx + 4 + seg * (self.W - 8) // 3
-                seg_w = (self.W - 8) // 3 - 1
-                seg_r = (seg_x, int(y + 5 + bob), seg_w, self.H - 8)
-                pygame.draw.ellipse(surf, shell_c, seg_r)
-                pygame.draw.ellipse(surf, (body_c[0] + 20, body_c[1] + 10, min(255, body_c[2] + 15)), seg_r, 1)
-        else:
-            shell_r = (sx + 4, int(y + 4 + bob), self.W - 8, self.H - 6)
-            pygame.draw.ellipse(surf, shell_c, shell_r)
-            for sp in range(4):
-                sp_x = sx + 5 + sp * (self.W - 10) // 3
-                sp_y = int(y + 2 + bob)
-                pygame.draw.polygon(surf, (min(255, shell_c[0] + 30), shell_c[1], min(255, shell_c[2] + 20)),
-                                    [(sp_x, sp_y), (sp_x - 2, sp_y + 5), (sp_x + 2, sp_y + 5)])
+        # Top-left highlight pixel on shell
+        hi_c = (min(255, shell_c[0]+35), min(255, shell_c[1]+35), min(255, shell_c[2]+35))
+        pygame.draw.rect(surf, hi_c, (ox + 2 * px, oy + 1 * px, px, px))
 
-        head_x = cx + self.facing * (self.W // 2 - 2)
-        head_y = int(cy - 1 + bob)
-        head_r = int(4 * self.DEPTH_STYLES[self.depth]["size"])
-        pygame.draw.circle(surf, body_c, (head_x, head_y), head_r)
+        # 3 pairs of animated legs
+        for i in range(3):
+            swing  = int(math.sin(self.leg_phase + i * math.pi * 2 / 3) * px * 1.5)
+            row_y  = oy + (2 + i) * px
+            # Left leg
+            lleg_x = ox - px * 2 + swing
+            pygame.draw.rect(surf, leg_c, (lleg_x, row_y + px // 2, px * 2, px))
+            pygame.draw.rect(surf, leg_c, (lleg_x - px, row_y + px + px // 2, px, px))
+            # Right leg
+            rleg_x = ox + 10 * px - swing
+            pygame.draw.rect(surf, leg_c, (rleg_x, row_y + px // 2, px * 2, px))
+            pygame.draw.rect(surf, leg_c, (rleg_x + px, row_y + px + px // 2, px, px))
 
-        eye_off_x = self.facing * 3
-        eye_r = max(2, int(2.5 * self.DEPTH_STYLES[self.depth]["size"]))
-        pygame.draw.circle(surf, eye_c, (head_x + eye_off_x, head_y - 3), eye_r)
-        pygame.draw.circle(surf, eye_c, (head_x + eye_off_x, head_y + 3), eye_r)
-        pygame.draw.circle(surf, (255, 255, 200), (head_x + eye_off_x, head_y - 3), max(1, eye_r // 2))
-        pygame.draw.circle(surf, (255, 255, 200), (head_x + eye_off_x, head_y + 3), max(1, eye_r // 2))
+        # Head block (3 × 4 px, on whichever side the bug faces)
+        hx = (ox + 10 * px) if self.facing == 1 else (ox - 3 * px)
+        hy = oy + px
+        pygame.draw.rect(surf, body_c, (hx, hy, px * 3, px * 4))
 
-        ant_len = 6 + self.depth * 2
-        ant_wave = math.sin(self.leg_phase * 1.5) * 3
-        a1x = head_x + self.facing * 2
-        pygame.draw.line(surf, leg_c, (a1x, head_y - 2),
-                         (a1x + self.facing * ant_len, int(head_y - ant_len + ant_wave)), 1)
-        pygame.draw.line(surf, leg_c, (a1x, head_y + 1),
-                         (a1x + self.facing * ant_len, int(head_y - ant_len + 3 - ant_wave)), 1)
+        # Eyes (2 stacked, with white highlight)
+        ex = hx + px if self.facing == 1 else hx
+        for ey_row in [1, 3]:
+            pygame.draw.rect(surf, eye_c, (ex, hy + ey_row * px, px, px))
+            pygame.draw.rect(surf, (255, 255, 200),
+                             (ex, hy + ey_row * px, max(1, px // 2), max(1, px // 2)))
 
+        # Antennae (2 tiny pixel dots above head, animated)
+        ant_wave = int(math.sin(self.leg_phase * 1.5) * px)
+        ax = hx + px * 2 if self.facing == 1 else hx
+        pygame.draw.rect(surf, leg_c, (ax + ant_wave,      hy - px * 2, px, px))
+        pygame.draw.rect(surf, leg_c, (ax - ant_wave + px, hy - px,     px, px))
+
+        # Mandibles open/close during attack
         if self.attack_timer > 0:
-            prog = self.attack_timer / self.attack_duration
-            mand_open = math.sin(prog * math.pi) * 4
-            mx = head_x + self.facing * (head_r + 1)
-            pygame.draw.line(surf, (min(255, body_c[0] + 40), body_c[1], body_c[2]),
-                             (mx, int(head_y - 1)), (mx + self.facing * 3, int(head_y - 1 - mand_open)), 2)
-            pygame.draw.line(surf, (min(255, body_c[0] + 40), body_c[1], body_c[2]),
-                             (mx, int(head_y + 1)), (mx + self.facing * 3, int(head_y + 1 + mand_open)), 2)
+            prog      = self.attack_timer / self.attack_duration
+            mand_gap  = int(math.sin(prog * math.pi) * px * 2)
+            mand_c    = (min(255, body_c[0]+50), body_c[1], body_c[2])
+            mx        = (hx + px * 3) if self.facing == 1 else (hx - px)
+            pygame.draw.rect(surf, mand_c, (mx, hy, px, px + mand_gap))
+            pygame.draw.rect(surf, mand_c, (mx, hy + px * 3 - mand_gap, px, px + mand_gap))
 
+        # Health bar
         if self.health < self.max_health and not self.dead:
-            hb_w = max(20, self.W)
+            hb_w = max(20, 10 * px)
             hb_h = 3
-            hb_x = sx + self.W // 2 - hb_w // 2
-            hb_y = y - 6
+            hb_x = ox + 5 * px - hb_w // 2
+            hb_y = oy - 6
             pygame.draw.rect(surf, (30, 30, 40), (hb_x - 1, hb_y - 1, hb_w + 2, hb_h + 2))
             fill = int(hb_w * self.health / self.max_health)
             if fill > 0:
                 pygame.draw.rect(surf, (80, 200, 40), (hb_x, hb_y, fill, hb_h))
-
 
 
 class Bullet:
@@ -1799,11 +1916,13 @@ class CaveEntrance:
                 (cx + dx, cy - cave_h + 5 + dh),
             ])
 
-        glow_surf = pygame.Surface((cave_w, cave_h), pygame.SRCALPHA)
-        pygame.draw.ellipse(glow_surf, (0, 0, 0, 255), (10, 20, cave_w - 20, cave_h - 30))
-        surf.blit(glow_surf, (cx - cave_w // 2, cy - cave_h))
+        if not hasattr(self, '_void_cache'):
+            glow_surf = pygame.Surface((cave_w, cave_h), pygame.SRCALPHA)
+            pygame.draw.ellipse(glow_surf, (0, 0, 0, 255), (10, 20, cave_w - 20, cave_h - 30))
+            self._void_cache = glow_surf
+        surf.blit(self._void_cache, (cx - cave_w // 2, cy - cave_h))
 
-        font = pygame.font.SysFont("consolas", 14, bold=True)
+        font = _get_font("consolas", 14, bold=True)
         label = font.render("Cave Entrance", True, (140, 160, 120))
         pulse = int(180 + 50 * math.sin(t * 0.004))
         label.set_alpha(pulse)
@@ -1855,6 +1974,7 @@ class Player:
         self.dash_offset = 0.0
 
         self.arrow_count = 0
+        self.portal_spin = 0.0
 
     @property
     def active_weapon(self):
@@ -2073,12 +2193,16 @@ class Player:
         draw_x = int(self.screen_x + self.dash_offset + self.W // 2 - fw // 2)
         draw_y = int(self.y + self.H - fh)
 
-        shadow_w = 22
-        shadow_surf = pygame.Surface((shadow_w * 2, 6), pygame.SRCALPHA)
-        pygame.draw.ellipse(shadow_surf, (0, 0, 0, 50), (0, 0, shadow_w * 2, 6))
-        surf.blit(shadow_surf, (int(self.screen_x + self.W // 2 - shadow_w), GROUND_Y - 2))
+        if not hasattr(Player, '_shadow_surf'):
+            Player._shadow_surf = pygame.Surface((44, 6), pygame.SRCALPHA)
+            pygame.draw.ellipse(Player._shadow_surf, (0, 0, 0, 50), (0, 0, 44, 6))
+        surf.blit(Player._shadow_surf, (int(self.screen_x + self.W // 2 - 22), GROUND_Y - 2))
 
-        if self.hit_flash > 0 and self.hit_flash % 2 == 0:
+        if self.portal_spin != 0:
+            rotated = pygame.transform.rotate(frame, self.portal_spin)
+            rr = rotated.get_rect(center=(draw_x + fw // 2, draw_y + fh // 2))
+            surf.blit(rotated, rr)
+        elif self.hit_flash > 0 and self.hit_flash % 2 == 0:
             tinted = frame.copy()
             tint_overlay = pygame.Surface(tinted.get_size(), pygame.SRCALPHA)
             tint_overlay.fill((255, 80, 80, 100))
@@ -2226,10 +2350,11 @@ class Player:
             else:
                 return pygame.Rect(cx - 35, self.y + 5, 35, 45)
         elif weapon == "spear":
-            if self.facing == 1:
-                return pygame.Rect(cx + 5, self.y - 5, 60, 50)
-            else:
-                return pygame.Rect(cx - 65, self.y - 5, 60, 50)
+            angle = getattr(self, '_attack_angle', 0.0 if self.facing == 1 else math.pi)
+            reach = 55
+            hx = cx + math.cos(angle) * reach * 0.5
+            hy = (self.y + self.H // 2) + math.sin(angle) * reach * 0.5
+            return pygame.Rect(int(hx) - 30, int(hy) - 25, 60, 50)
         return None
 
 
@@ -2288,6 +2413,7 @@ class NPC:
         self.has_dropped = False
 
         self.knockback_vx = 0.0
+        self.talk_cooldown = 0
 
     def take_hit(self, direction=1, damage=15):
         if self.hit_flash > 0 or self.dead:
@@ -2352,6 +2478,8 @@ class NPC:
             self.hit_flash -= 1
         if self.warn_timer > 0:
             self.warn_timer -= 1
+        if self.talk_cooldown > 0:
+            self.talk_cooldown -= 1
             if self.warn_timer <= 0:
                 self.warned = False
 
@@ -2393,6 +2521,8 @@ class NPC:
 
     def interact(self):
         if self.in_range:
+            if self.talk_cooldown > 0:
+                return
             if not self.talking:
                 if self.dialogue_finished and not self.spear_dialogue_done:
                     self.dialogue = self.spear_dialogue
@@ -2416,6 +2546,7 @@ class NPC:
                     if self.dialogue_index >= len(self.dialogue):
                         self.dialogue_finished = True
                         self.talking = False
+                        self.talk_cooldown = 60
 
     def draw(self, surf):
         sx = int(self.screen_x)
@@ -2534,9 +2665,10 @@ class NPC:
         pygame.draw.line(surf, leg_c, (cx + 5, int(body_y + 46)),
                          (cx + 6, int(body_y + 56)), 4)
 
-        shadow_s = pygame.Surface((32, 6), pygame.SRCALPHA)
-        pygame.draw.ellipse(shadow_s, (0, 0, 0, 50), (0, 0, 32, 6))
-        surf.blit(shadow_s, (cx - 16, GROUND_Y - 2))
+        if not hasattr(GateGuard, '_shadow_s'):
+            GateGuard._shadow_s = pygame.Surface((32, 6), pygame.SRCALPHA)
+            pygame.draw.ellipse(GateGuard._shadow_s, (0, 0, 0, 50), (0, 0, 32, 6))
+        surf.blit(GateGuard._shadow_s, (cx - 16, GROUND_Y - 2))
 
         if self.hostile and self.health < self.max_health:
             hb_w = 40
@@ -2549,7 +2681,7 @@ class NPC:
                 pygame.draw.rect(surf, (200, 50, 50), (hb_x, hb_y, fill, hb_h))
 
         if self.warned and self.warn_timer > 0:
-            warn_font = pygame.font.SysFont("consolas", 13, bold=True)
+            warn_font = _get_font("consolas", 13, bold=True)
             warn_text = warn_font.render("Watch it! Hit me again and you're dead.", True, (255, 100, 80))
             bw = warn_text.get_width() + 14
             bh = warn_text.get_height() + 8
@@ -2566,14 +2698,14 @@ class NPC:
                                 [(cx - 4, by + bh), (cx + 4, by + bh), (cx, by + bh + 6)])
 
         if self.hostile:
-            exc_font = pygame.font.SysFont("consolas", 18, bold=True)
+            exc_font = _get_font("consolas", 18, bold=True)
             exc = exc_font.render("!", True, (255, 50, 50))
             pulse = int(200 + 55 * math.sin(pygame.time.get_ticks() * 0.008))
             exc.set_alpha(pulse)
             surf.blit(exc, (cx - 4, int(body_y - 26)))
 
         if self.in_range and not self.talking and not self.hostile and not self.warned:
-            prompt_font = pygame.font.SysFont("consolas", 14, bold=True)
+            prompt_font = _get_font("consolas", 14, bold=True)
             prompt = prompt_font.render("[E] Talk", True, (200, 180, 120))
             pulse = int(180 + 40 * math.sin(pygame.time.get_ticks() * 0.005))
             prompt.set_alpha(pulse)
@@ -2604,12 +2736,9 @@ class NPC:
         box_x = WIDTH // 2 - box_w // 2
         box_y = HEIGHT - box_h - 10
 
-        box_surf = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
-        pygame.draw.rect(box_surf, (10, 10, 16, 240), (0, 0, box_w, box_h), border_radius=10)
-        pygame.draw.rect(box_surf, (50, 45, 40, 200), (0, 0, box_w, box_h), 2, border_radius=10)
-        surf.blit(box_surf, (box_x, box_y))
+        surf.blit(_dialogue_box, (box_x, box_y))
 
-        name_font = pygame.font.SysFont("consolas", 18, bold=True)
+        name_font = _get_font("consolas", 18, bold=True)
         if speaker == "You":
             name_color = (120, 160, 220)
         elif "Guard" in speaker:
@@ -2621,7 +2750,7 @@ class NPC:
 
         pygame.draw.line(surf, (40, 38, 32), (box_x + 18, box_y + 36), (box_x + box_w - 18, box_y + 36), 1)
 
-        text_font = pygame.font.SysFont("consolas", 15)
+        text_font = _get_font("consolas", 15)
         words = display_text.split(" ")
         lines = []
         current = ""
@@ -2639,7 +2768,7 @@ class NPC:
             line_render = text_font.render(line, True, (190, 185, 175))
             surf.blit(line_render, (box_x + 18, box_y + 46 + i * 20))
 
-        cont_font = pygame.font.SysFont("consolas", 13)
+        cont_font = _get_font("consolas", 13)
         blink = int(150 + 60 * math.sin(pygame.time.get_ticks() * 0.006))
         if self.tw_line_done:
             if self.dialogue_index < len(self.dialogue) - 1:
@@ -2650,7 +2779,158 @@ class NPC:
             surf.blit(cont_text, (box_x + box_w - cont_text.get_width() - 18, box_y + box_h - 24))
 
 
+class VillagerNPC:
+    """Generic talkable village NPC with talk cooldown. No combat."""
+    W, H = 28, 54
+    _prompt_font = None
+    _cont_font   = None
+    _name_font   = None
+    _text_font   = None
+
+    def __init__(self, world_x, name, dialogue, tunic_color=(75, 70, 85)):
+        self.world_x     = world_x
+        self.y           = GROUND_Y - self.H
+        self.screen_x    = 0.0
+        self.idle_timer  = random.random() * 6
+        self.facing      = -1
+        self.name        = name
+        self.tunic_color = tunic_color
+        self.in_range    = False
+        self.talking     = False
+        self.dialogue_index   = 0
+        self.dialogue_finished = False
+        self.tw_char_index = 0
+        self.tw_timer      = 0
+        self.tw_line_done  = False
+        self.dialogue      = dialogue
+        self.talk_cooldown = 0
+        if VillagerNPC._prompt_font is None:
+            VillagerNPC._prompt_font = _get_font("consolas", 14, bold=True)
+            VillagerNPC._cont_font   = _get_font("consolas", 13)
+            VillagerNPC._name_font   = _get_font("consolas", 18, bold=True)
+            VillagerNPC._text_font   = _get_font("consolas", 15)
+
+    def update(self, cam_x, player_screen_x, player_w):
+        self.screen_x = self.world_x - cam_x
+        self.idle_timer += 0.02
+        if self.talk_cooldown > 0:
+            self.talk_cooldown -= 1
+        dist = abs(self.screen_x + self.W // 2 - (player_screen_x + player_w // 2))
+        self.in_range = dist < 80
+        if not self.in_range and self.talking:
+            self.talking = False
+
+    def interact(self):
+        if not self.in_range or self.talk_cooldown > 0:
+            return
+        if not self.talking:
+            self.talking = True
+            self.dialogue_index    = 0
+            self.dialogue_finished = False
+            self.tw_char_index     = 0
+            self.tw_timer          = 0
+            self.tw_line_done      = False
+        elif not self.dialogue_finished:
+            if not self.tw_line_done:
+                self.tw_line_done = True
+                if self.dialogue_index < len(self.dialogue):
+                    self.tw_char_index = len(self.dialogue[self.dialogue_index][1])
+            else:
+                self.dialogue_index += 1
+                self.tw_char_index = 0
+                self.tw_timer      = 0
+                self.tw_line_done  = False
+                if self.dialogue_index >= len(self.dialogue):
+                    self.dialogue_finished = True
+                    self.talking           = False
+                    self.talk_cooldown     = 60
+
+    def draw(self, surf):
+        sx = int(self.screen_x)
+        if sx < -80 or sx > WIDTH + 80:
+            return
+        y      = int(self.y)
+        bob    = math.sin(self.idle_timer) * 1.0
+        body_y = y + bob
+        cx     = sx + self.W // 2
+        tc     = self.tunic_color
+        pygame.draw.polygon(surf, tc, [
+            (cx - 11, int(body_y + 10)), (cx + 11, int(body_y + 10)),
+            (cx + 12, int(body_y + 44)), (cx - 12, int(body_y + 44))
+        ])
+        pygame.draw.line(surf,
+            (max(0, tc[0]-20), max(0, tc[1]-20), max(0, tc[2]-20)),
+            (cx - 11, int(body_y + 27)), (cx + 11, int(body_y + 27)), 2)
+        pygame.draw.circle(surf, (108, 93, 78), (cx, int(body_y + 4)), 8)
+        pygame.draw.circle(surf, (45, 40, 38), (cx - 2, int(body_y + 4)), 1)
+        pygame.draw.circle(surf, (45, 40, 38), (cx + 2, int(body_y + 4)), 1)
+        pygame.draw.line(surf, tc, (cx - 11, int(body_y + 14)), (cx - 16, int(body_y + 30)), 3)
+        pygame.draw.line(surf, tc, (cx + 11, int(body_y + 14)), (cx + 16, int(body_y + 30)), 3)
+        pygame.draw.line(surf, (55, 50, 65), (cx - 4, int(body_y + 44)), (cx - 5, int(body_y + 54)), 4)
+        pygame.draw.line(surf, (55, 50, 65), (cx + 4, int(body_y + 44)), (cx + 5, int(body_y + 54)), 4)
+        if not hasattr(VillagerNPC, '_shadow_s'):
+            VillagerNPC._shadow_s = pygame.Surface((30, 5), pygame.SRCALPHA)
+            pygame.draw.ellipse(VillagerNPC._shadow_s, (0, 0, 0, 40), (0, 0, 30, 5))
+        surf.blit(VillagerNPC._shadow_s, (cx - 15, GROUND_Y - 2))
+        if self.in_range and not self.talking and self.talk_cooldown == 0:
+            prompt = self._prompt_font.render("[E] Talk", True, (200, 180, 120))
+            pulse  = int(180 + 40 * math.sin(pygame.time.get_ticks() * 0.005))
+            prompt.set_alpha(pulse)
+            surf.blit(prompt, (cx - prompt.get_width() // 2, int(body_y - 28)))
+
+    def draw_dialogue(self, surf):
+        if not self.talking or self.dialogue_finished:
+            return
+        if self.dialogue_index >= len(self.dialogue):
+            return
+        speaker, text = self.dialogue[self.dialogue_index]
+        self.tw_timer += 1
+        chars_per_tick = 1 if self.tw_timer % 2 == 0 else 0
+        if not self.tw_line_done:
+            if self.tw_char_index < len(text):
+                self.tw_char_index += chars_per_tick
+                if chars_per_tick > 0 and typewriter_sfx:
+                    typewriter_sfx.play()
+            if self.tw_char_index >= len(text):
+                self.tw_char_index = len(text)
+                self.tw_line_done  = True
+        display_text = text[:self.tw_char_index]
+        box_w, box_h = 800, 140
+        box_x = WIDTH // 2 - box_w // 2
+        box_y = HEIGHT - box_h - 10
+        surf.blit(_dialogue_box, (box_x, box_y))
+        name_color  = (120, 160, 220) if speaker == "You" else (200, 165, 80)
+        name_render = self._name_font.render(speaker, True, name_color)
+        surf.blit(name_render, (box_x + 18, box_y + 12))
+        pygame.draw.line(surf, (40, 38, 32), (box_x + 18, box_y + 36), (box_x + box_w - 18, box_y + 36), 1)
+        words   = display_text.split(" ")
+        lines   = []
+        current = ""
+        for word in words:
+            test = current + " " + word if current else word
+            if self._text_font.size(test)[0] > box_w - 44:
+                lines.append(current)
+                current = word
+            else:
+                current = test
+        if current:
+            lines.append(current)
+        for i, line in enumerate(lines):
+            surf.blit(self._text_font.render(line, True, (190, 185, 175)), (box_x + 18, box_y + 46 + i * 20))
+        blink = int(150 + 60 * math.sin(pygame.time.get_ticks() * 0.006))
+        if self.tw_line_done:
+            if self.dialogue_index < len(self.dialogue) - 1:
+                cont = self._cont_font.render("Press E to continue...", True, (100, 95, 80))
+            else:
+                cont = self._cont_font.render("Press E to end.", True, (100, 95, 80))
+            cont.set_alpha(blink)
+            surf.blit(cont, (box_x + box_w - cont.get_width() - 18, box_y + box_h - 24))
+
+
 class Campfire:
+    _glow_cache = {}  # glow_r -> Surface
+    _big_glow_cache = {}  # big_glow_r -> Surface
+
     def __init__(self, world_x, y):
         self.world_x = world_x
         self.y = y
@@ -2662,7 +2942,8 @@ class Campfire:
         self.screen_x = self.world_x - cam_x
         sx = self.screen_x
         if -200 < sx < WIDTH + 200:
-            if random.random() < 0.6:
+            rate = 0.3 if _IS_WEB else 0.6
+            if random.random() < rate:
                 particles.add(Particle(
                     sx + random.randint(-6, 6), self.y,
                     random.uniform(-0.4, 0.4), random.uniform(-3, -1),
@@ -2670,7 +2951,8 @@ class Campfire:
                     random.choice([EMBER, ACCENT_GLOW, (255, 200, 60), (255, 140, 30)]),
                     random.randint(2, 4), -0.02
                 ))
-            if random.random() < 0.15:
+            smoke_rate = 0.07 if _IS_WEB else 0.15
+            if random.random() < smoke_rate:
                 particles.add(Particle(
                     sx + random.randint(-4, 4), self.y - 10,
                     random.uniform(-0.3, 0.3), random.uniform(-1.5, -0.5),
@@ -2690,14 +2972,18 @@ class Campfire:
             pygame.draw.circle(surf, (40, 40, 48), (int(stx), int(sty)), 3)
 
         glow_r = 60 + int(15 * math.sin(self.timer * 0.15))
-        glow = pygame.Surface((glow_r * 2, glow_r), pygame.SRCALPHA)
-        pygame.draw.ellipse(glow, (255, 80, 20, 18), (0, 0, glow_r * 2, glow_r))
-        surf.blit(glow, (sx - glow_r, self.y - glow_r // 2 + 10))
+        if glow_r not in Campfire._glow_cache:
+            s = pygame.Surface((glow_r * 2, glow_r), pygame.SRCALPHA)
+            pygame.draw.ellipse(s, (255, 80, 20, 18), (0, 0, glow_r * 2, glow_r))
+            Campfire._glow_cache[glow_r] = s
+        surf.blit(Campfire._glow_cache[glow_r], (sx - glow_r, self.y - glow_r // 2 + 10))
 
         big_glow_r = 120 + int(20 * math.sin(self.timer * 0.1))
-        big_glow = pygame.Surface((big_glow_r * 2, big_glow_r * 2), pygame.SRCALPHA)
-        pygame.draw.circle(big_glow, (255, 60, 20, 8), (big_glow_r, big_glow_r), big_glow_r)
-        surf.blit(big_glow, (sx - big_glow_r, self.y - big_glow_r))
+        if big_glow_r not in Campfire._big_glow_cache:
+            s = pygame.Surface((big_glow_r * 2, big_glow_r * 2), pygame.SRCALPHA)
+            pygame.draw.circle(s, (255, 60, 20, 8), (big_glow_r, big_glow_r), big_glow_r)
+            Campfire._big_glow_cache[big_glow_r] = s
+        surf.blit(Campfire._big_glow_cache[big_glow_r], (sx - big_glow_r, self.y - big_glow_r))
 
     def get_hover_rect(self):
         return pygame.Rect(int(self.screen_x) - 25, self.y - 20, 50, 40)
@@ -2708,54 +2994,52 @@ CAVE_WIDTH = 2000
 def draw_cave_background(cam_x, depth):
     """Draw a convincing cave interior — rocky walls, stalactites, cobwebs."""
     fog_colors = {
-        1: (14, 11, 18), 2: (10, 8, 14), 3: (8, 6, 12),
-        4: (6, 5, 10),   5: (5, 4, 8),   6: (4, 3, 7),
-        7: (3, 3, 6),    8: (2, 2, 5),
+        1: (18, 18, 20), 2: (14, 14, 16), 3: (11, 11, 13),
+        4: (9, 9, 11),   5: (7, 7, 9),   6: (6, 6, 8),
+        7: (5, 5, 7),    8: (4, 4, 5),
     }
-    screen.fill(fog_colors.get(depth, (14, 11, 18)))
+    screen.fill(fog_colors.get(depth, (18, 18, 20)))
 
     t    = pygame.time.get_ticks()
     r    = random.Random(depth * 137 + 7)
     r2   = random.Random(depth * 1337 + 42)
 
     wall_c = {
-        1: (36, 32, 44), 2: (28, 24, 36), 3: (22, 18, 30),
-        4: (18, 14, 26), 5: (14, 10, 22), 6: (11, 8, 18),
-        7: (9,  6, 15),  8: (7,  5, 12),
+        1: (42, 42, 44), 2: (34, 34, 36), 3: (27, 27, 30),
+        4: (22, 22, 26), 5: (18, 18, 22), 6: (14, 14, 18),
+        7: (11, 11, 15), 8: (8,  8,  12),
     }
-    wc = wall_c.get(depth, (36, 32, 44))
+    wc = wall_c.get(depth, (42, 42, 44))
     wc2 = tuple(min(255, c + 8) for c in wc)
 
     for pass_idx, y_base, col in ((0, 105, wc), (1, 88, wc2)):
         pts = [(0, 0)]
-        for px in range(0, WIDTH + 50, 22):
-            jitter = r.randint(-28, 28) + int(18 * math.sin(px * 0.018 + depth + pass_idx))
-            pts.append((px, y_base + jitter))
+        wx_start = int(cam_x) - 50
+        wx_end = int(cam_x) + WIDTH + 50
+        for wx in range(wx_start, wx_end + 22, 22):
+            jitter = int(28 * math.sin(wx * 0.018 + depth + pass_idx)) + int(18 * math.sin(wx * 0.032 + depth * 2))
+            sx = wx - int(cam_x)
+            pts.append((sx, y_base + jitter))
         pts.append((WIDTH, 0))
         pygame.draw.polygon(screen, col, pts)
 
-    for side in (0, WIDTH):
-        for i in range(6):
-            wy = r.randint(100, GROUND_Y - 40)
-            ww = r.randint(18, 55)
-            wh = r.randint(22, 70)
-            sign = 1 if side == 0 else -1
-            wall_pts = [
-                (side, wy),
-                (side + sign * ww, wy + wh // 2),
-                (side, wy + wh),
-            ]
-            pygame.draw.polygon(screen, wc, wall_pts)
-
-    n_stalact = 10 + depth * 2
-    ceil_y_fn = lambda px: 90 + int(20 * math.sin(px * 0.018 + depth))
-    for i in range(n_stalact):
-        sx = r.randint(30, WIDTH - 30)
-        sh = r.randint(20 + depth * 3, 60 + depth * 5)
-        sw = r.randint(5, 12 + depth)
-        cy = ceil_y_fn(sx)
-        tip_c   = tuple(max(0, c - 6) for c in wc)
-        side_c  = tuple(min(255, c + 10) for c in wc)
+    # World-space stalactites — scroll correctly with cam_x
+    r_stl = random.Random(depth * 311 + 5)
+    ceil_y_fn = lambda wx: 90 + int(20 * math.sin(wx * 0.018 + depth))
+    tip_c  = tuple(max(0, c - 6) for c in wc)
+    side_c = tuple(min(255, c + 10) for c in wc)
+    n_stalact = 50 + depth * 5
+    stalact_data = [
+        (r_stl.randint(0, CAVE_WIDTH),
+         r_stl.randint(20 + depth * 3, 60 + depth * 5),
+         r_stl.randint(5, 12 + depth))
+        for _ in range(n_stalact)
+    ]
+    for i, (wx, sh, sw) in enumerate(stalact_data):
+        sx = wx - int(cam_x)
+        if sx < -70 or sx > WIDTH + 70:
+            continue
+        cy = ceil_y_fn(wx)
         pygame.draw.polygon(screen, side_c,
             [(sx - sw // 2, cy), (sx + sw // 2, cy), (sx, cy + sh)])
         pygame.draw.line(screen, (min(255, wc[0]+20), min(255, wc[1]+18), min(255, wc[2]+25)),
@@ -2764,15 +3048,22 @@ def draw_cave_background(cam_x, depth):
         drip_y = int(cy + sh + drip_phase * 22)
         drip_a = int(150 * math.sin(drip_phase * math.pi))
         if drip_a > 20:
-            drip_s = pygame.Surface((4, 4), pygame.SRCALPHA)
-            pygame.draw.circle(drip_s, (130, 160, 180, drip_a), (2, 2), 2)
-            screen.blit(drip_s, (sx - 2, drip_y))
+            _drip_surf.set_alpha(drip_a)
+            screen.blit(_drip_surf, (sx - 2, drip_y))
 
-    n_stalag = 6 + depth
-    for i in range(n_stalag):
-        sx2 = r.randint(40, WIDTH - 40)
-        sh2 = r.randint(10, 28 + depth * 2)
-        sw2 = r.randint(6, 14)
+    # World-space stalagmites — scroll correctly with cam_x
+    r_stg = random.Random(depth * 211 + 13)
+    n_stalag = 28 + depth * 3
+    stalag_data = [
+        (r_stg.randint(0, CAVE_WIDTH),
+         r_stg.randint(10, 28 + depth * 2),
+         r_stg.randint(6, 14))
+        for _ in range(n_stalag)
+    ]
+    for wx2, sh2, sw2 in stalag_data:
+        sx2 = wx2 - int(cam_x)
+        if sx2 < -20 or sx2 > WIDTH + 20:
+            continue
         pygame.draw.polygon(screen, wc2,
             [(sx2 - sw2, GROUND_Y), (sx2 + sw2, GROUND_Y), (sx2, GROUND_Y - sh2)])
 
@@ -2781,23 +3072,26 @@ def draw_cave_background(cam_x, depth):
         wx = r2.choice([r2.randint(0, 140), r2.randint(WIDTH - 140, WIDTH)])
         wy = r2.randint(85, 200)
         wrad = r2.randint(28, 55)
-        web_col = (55, 52, 60, 140)
-        web_s = pygame.Surface((wrad * 2 + 4, wrad * 2 + 4), pygame.SRCALPHA)
-        for spoke in range(8):
-            ang = spoke * math.pi / 4
-            ex = int(wrad + wrad * math.cos(ang))
-            ey = int(wrad + wrad * math.sin(ang))
-            pygame.draw.line(web_s, web_col, (wrad, wrad), (ex, ey), 1)
-        for ring in (0.33, 0.6, 0.85):
-            pts_ring = []
-            for spoke in range(9):
+        key = (depth, i)
+        if key not in _web_cache:
+            web_col = (55, 52, 60, 140)
+            web_s = pygame.Surface((wrad * 2 + 4, wrad * 2 + 4), pygame.SRCALPHA)
+            for spoke in range(8):
                 ang = spoke * math.pi / 4
-                rx = int(wrad + wrad * ring * math.cos(ang))
-                ry = int(wrad + wrad * ring * math.sin(ang))
-                pts_ring.append((rx, ry))
-            if len(pts_ring) >= 3:
-                pygame.draw.polygon(web_s, web_col, pts_ring, 1)
-        screen.blit(web_s, (wx - wrad - 2, wy - wrad - 2))
+                ex = int(wrad + wrad * math.cos(ang))
+                ey = int(wrad + wrad * math.sin(ang))
+                pygame.draw.line(web_s, web_col, (wrad, wrad), (ex, ey), 1)
+            for ring in (0.33, 0.6, 0.85):
+                pts_ring = []
+                for spoke in range(9):
+                    ang = spoke * math.pi / 4
+                    rx = int(wrad + wrad * ring * math.cos(ang))
+                    ry = int(wrad + wrad * ring * math.sin(ang))
+                    pts_ring.append((rx, ry))
+                if len(pts_ring) >= 3:
+                    pygame.draw.polygon(web_s, web_col, pts_ring, 1)
+            _web_cache[key] = web_s
+        screen.blit(_web_cache[key], (wx - wrad - 2, wy - wrad - 2))
 
     n_glows = 3 + depth // 2
     for i in range(n_glows):
@@ -2805,28 +3099,29 @@ def draw_cave_background(cam_x, depth):
         gy = r.randint(160, GROUND_Y - 60)
         ga = int(9 + 7 * math.sin(t * 0.0015 + i * 2.1))
         if depth < 4:
-            gc = (35, 90, 50, ga)
+            gc_rgb = (35, 90, 50)
         elif depth < 7:
-            gc = (70, 35, 90, ga)
+            gc_rgb = (70, 35, 90)
         else:
-            gc = (90, 20, 20, ga)
-        glow_s = pygame.Surface((70, 70), pygame.SRCALPHA)
-        pygame.draw.circle(glow_s, gc, (35, 35), 35)
-        screen.blit(glow_s, (gx - 35, gy - 35))
+            gc_rgb = (90, 20, 20)
+        if gc_rgb not in _web_cache:                       # reuse dict for cave glows
+            gs = pygame.Surface((70, 70), pygame.SRCALPHA)
+            pygame.draw.circle(gs, (*gc_rgb, 255), (35, 35), 35)
+            _web_cache[gc_rgb] = gs
+        _web_cache[gc_rgb].set_alpha(ga)
+        screen.blit(_web_cache[gc_rgb], (gx - 35, gy - 35))
 
-    fog_alpha = min(80, depth * 9)
-    if fog_alpha > 0:
-        fog_s = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        fog_s.fill((0, 0, 0, fog_alpha))
+    fog_s = _get_fog(depth)
+    if fog_s is not None:
         screen.blit(fog_s, (0, 0))
 
 
 def draw_cave_ground(cam_x, depth):
     """Draw cave ground with rocky texture and moisture streaks."""
     gc_map = {
-        1: (22, 24, 30), 2: (18, 20, 26), 3: (14, 16, 22),
-        4: (11, 13, 19), 5: (9, 11, 17), 6: (7, 9, 15),
-        7: (5, 7, 13),   8: (4, 5, 11),
+        1: (26, 26, 30), 2: (22, 22, 26), 3: (18, 18, 22),
+        4: (15, 15, 19), 5: (12, 12, 17), 6: (10, 10, 15),
+        7: (8, 8, 13),   8: (6, 6, 11),
     }
     c   = gc_map.get(depth, (22, 24, 30))
     c_l = tuple(min(255, v + 12) for v in c)
@@ -2851,9 +3146,7 @@ def draw_cave_ground(cam_x, depth):
         mh = r2.randint(6, 20)
         msx = wmx - int(cam_x)
         if -4 < msx < WIDTH + 4:
-            streak_s = pygame.Surface((2, mh), pygame.SRCALPHA)
-            streak_s.fill((130, 150, 180, 55))
-            screen.blit(streak_s, (msx, my))
+            pygame.draw.line(screen, (130, 150, 180), (msx, my), (msx, my + mh), 1)
 
 
 def draw_ground_crack_effect(progress):
@@ -2901,7 +3194,8 @@ def draw_ground_crack_effect(progress):
 
 
 def spawn_ambient_particles():
-    if random.random() < 0.08:
+    _rate = 0.03 if _IS_WEB else 0.08
+    if random.random() < _rate:
         particles.add(Particle(
             random.randint(0, WIDTH), random.randint(200, GROUND_Y),
             random.uniform(-0.5, 0.5), random.uniform(-1.5, -0.3),
@@ -2909,7 +3203,8 @@ def spawn_ambient_particles():
             random.choice([EMBER, EMBER_DIM, ACCENT]),
             random.randint(1, 3), -0.01
         ))
-    if random.random() < 0.05:
+    _rate2 = 0.02 if _IS_WEB else 0.05
+    if random.random() < _rate2:
         particles.add(Particle(
             random.randint(0, WIDTH), random.randint(100, GROUND_Y - 20),
             random.uniform(-0.3, 0.3), random.uniform(-0.3, 0.3),
@@ -2928,22 +3223,22 @@ def draw_hud(player, game_start_time, cave_mode=False, wave=0, depth=0, xp=0):
         pygame.draw.rect(screen, (230, 60, 60), (bar_x, bar_y, fill_w, 3), border_radius=2)
     pygame.draw.rect(screen, MID_GREY, (bar_x - 2, bar_y - 2, bar_w + 4, bar_h + 4), 1, border_radius=3)
 
-    font_sm = pygame.font.SysFont("consolas", 13, bold=True)
+    font_sm = _get_font("consolas", 13, bold=True)
     hp_text = font_sm.render("HP", True, LIGHT_GREY)
     screen.blit(hp_text, (bar_x + 4, bar_y - 1))
 
     if xp > 0 or cave_mode:
-        xp_font = pygame.font.SysFont("consolas", 14, bold=True)
+        xp_font = _get_font("consolas", 14, bold=True)
         xp_text = xp_font.render(f"XP: {xp}", True, (200, 180, 60))
         screen.blit(xp_text, (bar_x, bar_y + bar_h + 6))
 
     if cave_mode and wave > 0:
-        wave_font = pygame.font.SysFont("georgia", 22, bold=True)
+        wave_font = _get_font("georgia", 22, bold=True)
         wave_str = f"Wave {to_roman(wave)}"
         wave_render = wave_font.render(wave_str, True, (200, 80, 80))
         screen.blit(wave_render, (WIDTH - wave_render.get_width() - 30, 20))
 
-        depth_font = pygame.font.SysFont("consolas", 15, bold=True)
+        depth_font = _get_font("consolas", 15, bold=True)
         depth_str = f"Depth {depth}"
         depth_render = depth_font.render(depth_str, True, (140, 140, 160))
         screen.blit(depth_render, (WIDTH - depth_render.get_width() - 30, 48))
@@ -2951,7 +3246,7 @@ def draw_hud(player, game_start_time, cave_mode=False, wave=0, depth=0, xp=0):
     elapsed = time.time() - game_start_time
     if elapsed < 7 and not cave_mode:
         alpha = max(0, min(255, int(255 * (1 - (elapsed - 4) / 3)))) if elapsed > 4 else 255
-        hint_font = pygame.font.SysFont("consolas", 14)
+        hint_font = _get_font("consolas", 14)
         hints = [
             "WASD / Arrows — Move & Jump",
             "Left Click — Attack",
@@ -2980,9 +3275,7 @@ def draw_hotbar(player):
         border_color = ACCENT_GLOW if selected else (50, 50, 65)
 
         if selected:
-            glow_s = pygame.Surface((slot_size + 8, slot_size + 8), pygame.SRCALPHA)
-            pygame.draw.rect(glow_s, (255, 60, 60, 30), (0, 0, slot_size + 8, slot_size + 8), border_radius=6)
-            screen.blit(glow_s, (x - 4, y - 4))
+            screen.blit(_hotbar_glow, (x - 4, y - 4))
 
         pygame.draw.rect(screen, bg_color, (x, y, slot_size, slot_size), border_radius=4)
         pygame.draw.rect(screen, border_color, (x, y, slot_size, slot_size), 2, border_radius=4)
@@ -3017,25 +3310,25 @@ def draw_hotbar(player):
             pygame.draw.polygon(screen, (200, 200, 220), [
                 (icx + 11, icy), (icx + 7, icy - 3), (icx + 7, icy + 3)])
             if player.arrow_count > 0:
-                cnt_font = pygame.font.SysFont("consolas", 11, bold=True)
+                cnt_font = _get_font("consolas", 11, bold=True)
                 cnt = cnt_font.render(str(player.arrow_count), True, (200, 220, 120))
                 screen.blit(cnt, (x + slot_size - cnt.get_width() - 3, y + slot_size - 16))
             else:
-                cnt_font = pygame.font.SysFont("consolas", 11, bold=True)
+                cnt_font = _get_font("consolas", 11, bold=True)
                 cnt = cnt_font.render("0", True, (180, 60, 60))
                 screen.blit(cnt, (x + slot_size - cnt.get_width() - 3, y + slot_size - 16))
 
-        num_font = pygame.font.SysFont("consolas", 11, bold=True)
+        num_font = _get_font("consolas", 11, bold=True)
         num = num_font.render(str(i + 1), True, (140, 135, 125) if selected else (80, 78, 70))
         screen.blit(num, (x + 3, y + 2))
 
-        name_font = pygame.font.SysFont("consolas", 12)
+        name_font = _get_font("consolas", 12)
         color = WHITE if selected else LIGHT_GREY
         name = name_font.render(item.capitalize(), True, color)
         screen.blit(name, (icx - name.get_width() // 2, y + slot_size + 4))
 
     if player.active_weapon == "spear":
-        ctrl_font = pygame.font.SysFont("consolas", 12, bold=True)
+        ctrl_font = _get_font("consolas", 12, bold=True)
         controls = [
             ("LMB", "Attack"),
             ("G", "Throw"),
@@ -3055,7 +3348,7 @@ def draw_hotbar(player):
             cd_text = ctrl_font.render(f"Throw CD: {player.throw_cooldown // 60 + 1}s", True, (180, 80, 80))
             screen.blit(cd_text, (ctrl_x, ctrl_y + 4))
     elif len(player.inventory) > 1:
-        ctrl_font = pygame.font.SysFont("consolas", 12, bold=True)
+        ctrl_font = _get_font("consolas", 12, bold=True)
         q_hint = ctrl_font.render("[Q] Drop", True, (140, 135, 125))
         screen.blit(q_hint, (start_x + total_w + 20, start_y - 6))
 
@@ -3090,14 +3383,16 @@ class UpgradeTable:
         pygame.draw.line(surf, (50, 42, 32), (sx + 25, y), (sx + 25, y - 40), 3)
         t = pygame.time.get_ticks()
         ga = int(120 + 60 * math.sin(t * 0.005))
-        glow = pygame.Surface((40, 40), pygame.SRCALPHA)
-        pygame.draw.circle(glow, (100, 200, 255, ga // 3), (20, 20), 20)
-        surf.blit(glow, (sx - 20, y - 60))
+        if not hasattr(UpgradeTable, '_glow40'):
+            UpgradeTable._glow40 = pygame.Surface((40, 40), pygame.SRCALPHA)
+            pygame.draw.circle(UpgradeTable._glow40, (100, 200, 255, 255), (20, 20), 20)
+        UpgradeTable._glow40.set_alpha(ga // 3)
+        surf.blit(UpgradeTable._glow40, (sx - 20, y - 60))
         pygame.draw.circle(surf, (150, 220, 255), (sx, y - 48), 8)
         pygame.draw.circle(surf, (200, 240, 255), (sx, y - 48), 4)
 
         if self.in_range and not self.menu_open:
-            font = pygame.font.SysFont("consolas", 14, bold=True)
+            font = _get_font("consolas", 14, bold=True)
             label = font.render("[E] Upgrade", True, (150, 220, 255))
             pulse = int(180 + 50 * math.sin(t * 0.005))
             label.set_alpha(pulse)
@@ -3114,18 +3409,18 @@ class UpgradeTable:
         pygame.draw.rect(bg, (80, 120, 200, 180), (0, 0, box_w, box_h), 2, border_radius=10)
         surf.blit(bg, (bx, by))
 
-        title_font = pygame.font.SysFont("georgia", 22, bold=True)
+        title_font = _get_font("georgia", 22, bold=True)
         title = title_font.render("Upgrade Table", True, (150, 220, 255))
         surf.blit(title, (bx + box_w // 2 - title.get_width() // 2, by + 12))
 
-        xp_font = pygame.font.SysFont("consolas", 14, bold=True)
+        xp_font = _get_font("consolas", 14, bold=True)
         xp_text = xp_font.render(f"XP Available: {xp}", True, (200, 180, 60))
         surf.blit(xp_text, (bx + 20, by + 45))
 
         pygame.draw.line(surf, (40, 60, 100), (bx + 20, by + 65), (bx + box_w - 20, by + 65), 1)
 
-        opt_font = pygame.font.SysFont("consolas", 15, bold=True)
-        lv_font  = pygame.font.SysFont("consolas", 12)
+        opt_font = _get_font("consolas", 15, bold=True)
+        lv_font  = _get_font("consolas", 12)
         for i, up in enumerate(self.upgrades):
             y = by + 80 + i * 45
             is_sel   = i == self.selected
@@ -3149,7 +3444,7 @@ class UpgradeTable:
                 pygame.draw.polygon(surf, (150, 220, 255), [
                     (bx + 22, y + 4), (bx + 30, y + 10), (bx + 22, y + 16)])
 
-        hint_font = pygame.font.SysFont("consolas", 12)
+        hint_font = _get_font("consolas", 12)
         hint = hint_font.render("Up/Down to select, E to buy, ESC to close", True, (80, 80, 100))
         surf.blit(hint, (bx + box_w // 2 - hint.get_width() // 2, by + box_h - 25))
 
@@ -3181,15 +3476,13 @@ async def main_menu():
 
     menu_music = os.path.join(BASE_DIR, "assets", "menusong.ogg")
     if os.path.exists(menu_music):
-        pygame.mixer.music.load(menu_music)
-        pygame.mixer.music.set_volume(music_volume)
-        pygame.mixer.music.play(-1)
+        queue_music(menu_music, music_volume)
 
-    title_font = pygame.font.SysFont("georgia", 74, bold=True)
-    sub_font = pygame.font.SysFont("consolas", 16)
-    menu_font = pygame.font.SysFont("consolas", 24, bold=True)
-    small_font = pygame.font.SysFont("consolas", 14)
-    footer_font = pygame.font.SysFont("consolas", 12)
+    title_font = _get_font("georgia", 74, bold=True)
+    sub_font = _get_font("consolas", 16)
+    menu_font = _get_font("consolas", 24, bold=True)
+    small_font = _get_font("consolas", 14)
+    footer_font = _get_font("consolas", 12)
 
     options_list = ["Start Game", "Options", "Exit"]
     selected = 0
@@ -3202,7 +3495,9 @@ async def main_menu():
     fade_in = 255
 
     while True:
-        for event in pygame.event.get():
+        _events = pygame.event.get()
+        pump_music(_events)
+        for event in _events:
             if event.type == pygame.QUIT:
                 pygame.quit()
                 sys.exit()
@@ -3292,14 +3587,6 @@ async def main_menu():
                 s = max(1, int(p["size"] * alpha))
                 c = (int(r * alpha), int(g * alpha), int(b * alpha))
                 pygame.draw.circle(screen, c, (int(p["x"]), int(p["y"])), s)
-                if s > 1:
-                    glow = pygame.Surface((s * 6, s * 6), pygame.SRCALPHA)
-                    ar = int(r * alpha * 0.3)
-                    ag = int(g * alpha * 0.3)
-                    ab = int(b * alpha * 0.15)
-                    aa = int(40 * alpha)
-                    pygame.draw.circle(glow, (ar, ag, ab, aa), (s * 3, s * 3), s * 3)
-                    screen.blit(glow, (int(p["x"]) - s * 3, int(p["y"]) - s * 3))
         menu_particles = new_lp
 
         title_text = "THE SPEAR"
@@ -3392,8 +3679,6 @@ async def main_menu():
         footer = footer_font.render("The Spear  —  HackClub Mississauga", True, (35, 35, 48))
         screen.blit(footer, (WIDTH // 2 - footer.get_width() // 2, HEIGHT - 28))
 
-        screen.blit(vignette, (0, 0))
-
         if fade_in > 0:
             fade_in = max(0, fade_in - 5)
             fade_s = pygame.Surface((WIDTH, HEIGHT))
@@ -3407,9 +3692,9 @@ async def main_menu():
 
 
 async def wakeup_scene():
-    prompt_font = pygame.font.SysFont("consolas", 16)
-    hint_font = pygame.font.SysFont("consolas", 13)
-    room_font = pygame.font.SysFont("georgia", 28)
+    prompt_font = _get_font("consolas", 16)
+    hint_font = _get_font("consolas", 13)
+    room_font = _get_font("georgia", 28)
 
     wall_c = (42, 40, 52)
     floor_c = (30, 28, 35)
@@ -3446,7 +3731,9 @@ async def wakeup_scene():
     room_idle_right = room_walk_right[0]
 
     while True:
-        for event in pygame.event.get():
+        _events = pygame.event.get()
+        pump_music(_events)
+        for event in _events:
             if event.type == pygame.QUIT:
                 pygame.quit()
                 sys.exit()
@@ -3511,7 +3798,7 @@ async def wakeup_scene():
         if not awake:
             if bed_display is not None:
                 bdr = bed_display.get_rect()
-                bdr.midbottom = (bed_x + 100, room_y + room_h - 80)
+                bdr.midbottom = (bed_x + 100, room_y + room_h - 50)
                 screen.blit(bed_display, bdr)
             else:
                 pygame.draw.rect(screen, (55, 40, 30), (bed_x - 5, bed_y - 5, 210, 70), border_radius=4)
@@ -3523,7 +3810,7 @@ async def wakeup_scene():
 
             for i, (zx, zy, zs) in enumerate([(40, -30, 16), (55, -50, 20), (72, -72, 24)]):
                 z_alpha = int(120 + 80 * math.sin(frame_count * 0.04))
-                z_surf = pygame.font.SysFont("georgia", zs, bold=True).render("z", True, (100, 100, 130))
+                z_surf = _get_font("georgia", zs, bold=True).render("z", True, (100, 100, 130))
                 z_surf.set_alpha(max(0, z_alpha - i * 30))
                 screen.blit(z_surf, (bed_x + zx + int(3 * math.sin(frame_count * 0.02 + i)), bed_y + zy))
 
@@ -3534,11 +3821,9 @@ async def wakeup_scene():
         else:
             if bed_display is not None:
                 dimmed = bed_display.copy()
-                dim_overlay = pygame.Surface(dimmed.get_size(), pygame.SRCALPHA)
-                dim_overlay.fill((0, 0, 0, 120))
-                dimmed.blit(dim_overlay, (0, 0))
+                dimmed.set_alpha(150)
                 bdr = dimmed.get_rect()
-                bdr.midbottom = (bed_x + 100, room_y + room_h - 80)
+                bdr.midbottom = (bed_x + 100, room_y + room_h - 50)
                 screen.blit(dimmed, bdr)
             else:
                 pygame.draw.rect(screen, (70, 55, 50), (bed_x + 100, bed_y + 5, 95, 50), border_radius=5)
@@ -3622,8 +3907,8 @@ async def death_screen():
     prompt_timer = 0
     death_particles = []
 
-    font_big = pygame.font.SysFont("georgia", 76, bold=True)
-    font_sub = pygame.font.SysFont("consolas", 16)
+    font_big = _get_font("georgia", 76, bold=True)
+    font_sub = _get_font("consolas", 16)
 
     while True:
         for event in pygame.event.get():
@@ -3715,9 +4000,7 @@ async def play_game(debug=False):
 
     game_music = os.path.join(BASE_DIR, "assets", "villagesong.ogg")
     if os.path.exists(game_music):
-        pygame.mixer.music.load(game_music)
-        pygame.mixer.music.set_volume(music_volume)
-        pygame.mixer.music.play(-1)
+        queue_music(game_music, music_volume)
 
     player = Player()
     campfire = Campfire(500, GROUND_Y - 6)
@@ -3729,6 +4012,23 @@ async def play_game(debug=False):
     _debug_init = debug
     npc = NPC(village.home_door_world_x + 200)
     game_start_time = time.time()
+
+    # Extra story NPCs in the village
+    villager_smith = VillagerNPC(
+        village.world_x + 380,
+        "Mira",
+        [
+            ("Mira", "Careful where you're walking, I just sharpened that axe."),
+            ("You", "Sorry. Who are you?"),
+            ("Mira", "Mira. I smith for the village. Or I used to, before the supply runners stopped coming."),
+            ("Mira", "Three merchants vanished on the eastern road. Then silence. Last week the supply runner disappeared near that cave."),
+            ("You", "You think it's connected?"),
+            ("Mira", "I think everything's connected. That cave breathes wrong. I felt it standing 50 feet away."),
+            ("Mira", "Whatever's in there? It's not waiting. It's pulling."),
+        ],
+        tunic_color=(80, 58, 42)
+    )
+    villagers = [villager_smith]
 
     fence_x = village.world_x + village.total_w + 200
     fence = VillageFence(fence_x)
@@ -3763,6 +4063,61 @@ async def play_game(debug=False):
     upgrade_table = None
     cave_music_playing = False
     wave_announce_timer = 0
+    pre_cave_flash = 0
+
+    paused = False
+    depth_descend_timer = 0
+    fall_y_offset = 0
+    cave_lore_npcs: list = []
+
+    # Lore NPC data per depth — (name, tunic_color, dialogues)
+    CAVE_LORE = {
+        1: ("Wanderer", (62, 54, 68), [
+            ("Wanderer", "You followed the pull too?"),
+            ("You", "What is this place?"),
+            ("Wanderer", "The old maps call it the Wound. Something tore the earth open here."),
+            ("Wanderer", "I came looking for my brother. He went deeper three months ago."),
+            ("Wanderer", "I've been too afraid to follow. The things down here\u2014they breathe."),
+            ("Wanderer", "Don't stop moving. It notices stillness."),
+        ]),
+        2: ("Survivor", (50, 44, 58), [
+            ("Survivor", "Still breathing. Good."),
+            ("Survivor", "Depth Two. The bugs down here are different. They remember faces."),
+            ("You", "What do you mean, remember?"),
+            ("Survivor", "I watched one hesitate before killing a man it had seen before."),
+            ("Survivor", "It let him go. Then followed him home."),
+            ("Survivor", "There's a hum that starts here. Low. Wrong. Like counting."),
+        ]),
+        3: ("The Hollow", (40, 36, 52), [
+            ("The Hollow", "...you hear the numbers, don't you."),
+            ("You", "The humming? Yes."),
+            ("The Hollow", "Not a hum. It's a countdown."),
+            ("The Hollow", "I've been counting back. Something down there\u2019s been counting forward."),
+            ("The Hollow", "We are approaching the same number."),
+            ("The Hollow", "Whatever you're looking for\u2014find it before you reach zero."),
+        ]),
+        4: ("Ash-Marked", (34, 30, 46), [
+            ("Ash-Marked", "How many guards went in before you? Twelve?"),
+            ("You", "I don't know."),
+            ("Ash-Marked", "Twelve went in. Three are bugs now. Not metaphor."),
+            ("Ash-Marked", "The deeper you go the more it rewrites what you are."),
+            ("Ash-Marked", "Keep your name in your mouth. Say it out loud. Don't forget it."),
+            ("Ash-Marked", "I said mine too late."),
+        ]),
+        5: ("The Marked", (28, 24, 42), [
+            ("The Marked", "Forty days. I have been down here forty days."),
+            ("The Marked", "I no longer remember the sun. Or my village."),
+            ("The Marked", "But I remember what I came looking for."),
+            ("You", "What was that?"),
+            ("The Marked", "...I don't know anymore."),
+            ("The Marked", "But Agartha is real. The ground sings its name. You\u2019ll feel it soon."),
+            ("The Marked", "Don't come back. There's nothing left up there for someone like you now."),
+        ]),
+    }
+
+    def spawn_depth_lore_npc():
+        nonlocal cave_lore_npcs
+        cave_lore_npcs = []
 
     def start_cave_wave():
         nonlocal cave_wave, cave_wave_active, cave_bugs, wave_announce_timer
@@ -3816,7 +4171,8 @@ async def play_game(debug=False):
         cave_wave_timer = 0
         fade_alpha = 255
 
-        player.world_x = float(CAVE_WIDTH // 2)
+        player.portal_spin = 0.0
+        player.facing = 1
         player.y = GROUND_Y - player.H
 
         dropped_items.clear()
@@ -3825,6 +4181,7 @@ async def play_game(debug=False):
         thrown_arrows.clear()
         cave_bullets.clear()
         particles.clear()
+        spawn_depth_lore_npc()
 
         fight_music = os.path.join(BASE_DIR, "assets", "firstfight.ogg")
         if os.path.exists(fight_music):
@@ -3850,7 +4207,9 @@ async def play_game(debug=False):
             pygame.mixer.music.play(-1)
 
     while running:
-        for event in pygame.event.get():
+        _events = pygame.event.get()
+        pump_music(_events)
+        for event in _events:
             if event.type == pygame.QUIT:
                 pygame.mouse.set_visible(True)
                 pygame.quit()
@@ -3899,6 +4258,14 @@ async def play_game(debug=False):
                                     math.sin(angle) * random.uniform(1, 3),
                                     random.randint(6, 12), (220, 200, 120), 2, 0.08))
                         else:
+                            # Face toward mouse and store aim angle before swinging
+                            mouse_pos = pygame.mouse.get_pos()
+                            psx = player.screen_x + player.W // 2
+                            psy = player.y + player.H // 2
+                            dx = mouse_pos[0] - psx
+                            dy = mouse_pos[1] - psy
+                            player.facing = 1 if dx >= 0 else -1
+                            player._attack_angle = math.atan2(dy, dx)
                             player.start_attack()
             if event.type == pygame.MOUSEWHEEL:
                 if len(player.inventory) > 1:
@@ -3959,16 +4326,29 @@ async def play_game(debug=False):
                                 gate_guard.interact(player)
                             elif npc.in_range:
                                 npc.interact()
-                            elif cave_entrance.player_at_entrance(player.world_x, player.W) and fence.gate_open:
-                                enter_cave()
+                            else:
+                                for v in villagers:
+                                    if v.in_range:
+                                        v.interact()
+                                        break
+                                else:
+                                    if cave_entrance.player_at_entrance(player.world_x, player.W) and fence.gate_open:
+                                        enter_cave()
+                        elif cave_mode:
+                            for v in cave_lore_npcs:
+                                if v.in_range:
+                                    v.interact()
+                                    break
 
                 if event.key == pygame.K_ESCAPE:
-                    pygame.mixer.music.stop()
-                    pygame.mouse.set_visible(True)
-                    return "menu"
+                    paused = not paused
 
                 if event.key == pygame.K_q:
-                    if not player.dead and player.active_weapon != "fist":
+                    if paused:
+                        pygame.mixer.music.stop()
+                        pygame.mouse.set_visible(True)
+                        return "menu"
+                    elif not player.dead and player.active_weapon != "fist":
                         drop_type = player.active_weapon
                         player.inventory.remove(drop_type)
                         if player.hotbar_index >= len(player.inventory):
@@ -4037,15 +4417,15 @@ async def play_game(debug=False):
         keys = pygame.key.get_pressed()
 
         if not cave_mode:
-            any_talking = npc.talking or gate_guard.talking
+            any_talking = npc.talking or gate_guard.talking or any(v.talking for v in villagers)
         else:
-            any_talking = False
+            any_talking = any(v.talking for v in cave_lore_npcs)
 
         auto_walking = (not cave_mode and gate_guard.chasing)
 
         menu_open = upgrade_table and upgrade_table.menu_open
 
-        if not any_talking and not player.dead and not menu_open and not auto_walking:
+        if not any_talking and not player.dead and not menu_open and not auto_walking and not paused:
             player.update(keys)
         else:
             player.idle_timer += 0.03
@@ -4064,6 +4444,8 @@ async def play_game(debug=False):
                        player_world_x=player.world_x, player_obj=player)
             gate_guard.update(cam_x, player.screen_x, player.W, player_obj=player)
             cave_entrance.update(cam_x)
+            for v in villagers:
+                v.update(cam_x, player.screen_x, player.W)
 
         for ts in thrown_spears:
             ts.update(cam_x)
@@ -4144,11 +4526,18 @@ async def play_game(debug=False):
                     gate_guard.chasing = True
 
             if gate_guard.chasing and not cave_mode:
-                player.world_x += 3.5
-                player.facing = 1
-                player.vx = 3.5
-                if cave_entrance.player_at_entrance(player.world_x, player.W):
-                    enter_cave()
+                if pre_cave_flash == 0:
+                    player.world_x += 3.5
+                    player.facing   = -1   # face left — resisting the pull
+                    player.vx       = 3.5
+                    player.portal_spin = (player.portal_spin + 4) % 360
+                    if cave_entrance.player_at_entrance(player.world_x, player.W):
+                        pre_cave_flash = 1  # trigger white-flash sequence
+                else:
+                    pre_cave_flash += 1
+                    if pre_cave_flash >= 28:
+                        pre_cave_flash = 0
+                        enter_cave()
 
         if cave_mode:
             if player.world_x < 10:
@@ -4185,11 +4574,14 @@ async def play_game(debug=False):
                             player.health = min(player.max_health, player.health + 8)
 
         if cave_mode:
-            for bug in cave_bugs:
-                if isinstance(bug, ArmedGuard):
-                    bug.update(cam_x, player.world_x, player, cave_bullets)
-                else:
-                    bug.update(cam_x, player.world_x, player)
+            for v in cave_lore_npcs:
+                v.update(cam_x, player.screen_x, player.W)
+            if not paused:
+                for bug in cave_bugs:
+                    if isinstance(bug, ArmedGuard):
+                        bug.update(cam_x, player.world_x, player, cave_bullets)
+                    else:
+                        bug.update(cam_x, player.world_x, player)
             for blt in cave_bullets[:]:
                 blt.update(cam_x)
                 if not blt.alive:
@@ -4210,7 +4602,7 @@ async def play_game(debug=False):
                             player.vy = -10
                             player.i_frames = 20
                             kb_dir = 1 if bug.world_x > player.world_x else -1
-                            died = bug.take_hit(kb_dir, 30)
+                            died = bug.take_hit(kb_dir, 15)
                             if died:
                                 cave_xp += bug.xp_value
                                 player.health = min(player.max_health, player.health + 8)
@@ -4260,17 +4652,32 @@ async def play_game(debug=False):
             if cave_wave_active:
                 alive_bugs = [b for b in cave_bugs if not b.dead]
                 if len(alive_bugs) == 0 and len(cave_bugs) > 0:
-                    drop_chance = jugnade_drop_chance.get(cave_wave, 0.2)
-                    if random.random() < drop_chance:
-                        dead_bugs = [b for b in cave_bugs if b.dead]
-                        if dead_bugs:
-                            last_bug = dead_bugs[-1]
-                            dropped_items.append(DroppedItem(last_bug.world_x, "jugnade"))
+                    dead_bugs = [b for b in cave_bugs if b.dead]
+                    # Jugnade drop — higher base chance
+                    drop_chance = jugnade_drop_chance.get(cave_wave, 0.35)
+                    if random.random() < drop_chance and dead_bugs:
+                        dropped_items.append(DroppedItem(dead_bugs[-1].world_x, "jugnade"))
+                    # Extra jugnade on deeper waves
+                    if cave_depth >= 3 and random.random() < 0.4 and dead_bugs:
+                        dropped_items.append(DroppedItem(
+                            dead_bugs[0].world_x + random.randint(-40, 40), "jugnade"))
+                    # Spear drop if player doesn't have one
+                    if "spear" not in player.inventory and random.random() < 0.55 and dead_bugs:
+                        dropped_items.append(DroppedItem(
+                            dead_bugs[len(dead_bugs) // 2].world_x, "spear"))
+                    # ArmedGuard drops
                     for ag in [b for b in cave_bugs if b.dead and isinstance(b, ArmedGuard)]:
-                        if random.random() < 0.35 and "bow" not in player.inventory:
+                        if random.random() < 0.55 and "bow" not in player.inventory:
                             dropped_items.append(DroppedItem(ag.world_x, "bow"))
                         dropped_items.append(
                             DroppedItem(ag.world_x + random.randint(-25, 25), "arrows"))
+                        dropped_items.append(
+                            DroppedItem(ag.world_x + random.randint(-30, 30), "arrows"))
+                    # Spider drops arrows
+                    for sp in [b for b in cave_bugs if b.dead and isinstance(b, Spider)]:
+                        if random.random() < 0.4:
+                            dropped_items.append(DroppedItem(
+                                sp.world_x + random.randint(-20, 20), "arrows"))
                     cave_wave_active = False
                     cave_wave_timer = 0
                     player.health = player.max_health
@@ -4299,6 +4706,8 @@ async def play_game(debug=False):
                     particles.clear()
                     fade_alpha = 200
                     upgrade_table = None
+                    depth_descend_timer = 90
+                    spawn_depth_lore_npc()
 
                     if cave_depth == 6:
                         await agartha_ending()
@@ -4378,6 +4787,8 @@ async def play_game(debug=False):
 
             for bug in cave_bugs:
                 bug.draw(screen)
+            for v in cave_lore_npcs:
+                v.draw(screen)
 
             if upgrade_table:
                 upgrade_table.draw(screen)
@@ -4391,12 +4802,18 @@ async def play_game(debug=False):
             npc.draw(screen)
             gate_guard.draw(screen)
             cave_entrance.draw(screen)
+            for v in villagers:
+                v.draw(screen)
 
         for item in dropped_items:
             item.draw(screen)
+            if item.near_player(player.screen_x, player.W):
+                item.draw_label(screen)
 
         for ts in thrown_spears:
             ts.draw(screen)
+            if ts.near_player(player.screen_x, player.W):
+                ts.draw_label(screen)
 
         for jug in thrown_jugnades:
             jug.draw(screen)
@@ -4410,6 +4827,37 @@ async def play_game(debug=False):
         player.draw(screen)
         particles.draw(screen)
 
+        # Portal resistance speech bubble
+        if gate_guard.chasing and not cave_mode and pre_cave_flash == 0:
+            _px_cx = int(player.screen_x + player.W // 2)
+            _py_top = int(player.y) - 14
+            _resist_font = _get_font("consolas", 15, bold=True)
+            _resist_surf = _resist_font.render("WHAT'S HAPPENING?!", True, (255, 80, 50))
+            _rbw = _resist_surf.get_width() + 16
+            _rbh = _resist_surf.get_height() + 10
+            _rbx = _px_cx - _rbw // 2
+            _rby = _py_top - _rbh - 8
+            _rbubble = pygame.Surface((_rbw, _rbh), pygame.SRCALPHA)
+            pygame.draw.rect(_rbubble, (10, 6, 10, 225), (0, 0, _rbw, _rbh), border_radius=6)
+            pygame.draw.rect(_rbubble, (200, 55, 35, 200), (0, 0, _rbw, _rbh), 2, border_radius=6)
+            screen.blit(_rbubble, (_rbx, _rby))
+            screen.blit(_resist_surf, (_rbx + 8, _rby + 5))
+            pygame.draw.polygon(screen, (10, 6, 10), [
+                (_px_cx - 5, _rby + _rbh),
+                (_px_cx + 5, _rby + _rbh),
+                (_px_cx,     _rby + _rbh + 7)
+            ])
+
+        # White flash when entering portal
+        if pre_cave_flash > 0:
+            _flash_t = pre_cave_flash / 27.0
+            _flash_a = int(255 * math.sin(_flash_t * math.pi))
+            if _flash_a > 0:
+                _wflash = pygame.Surface((WIDTH, HEIGHT))
+                _wflash.fill((255, 255, 255))
+                _wflash.set_alpha(_flash_a)
+                screen.blit(_wflash, (0, 0))
+
         if cave_collapse_active:
             draw_ground_crack_effect(cave_collapse_progress)
 
@@ -4417,7 +4865,7 @@ async def play_game(debug=False):
             mouse_pos = pygame.mouse.get_pos()
             fire_rect = campfire.get_hover_rect()
             if fire_rect.collidepoint(mouse_pos):
-                bubble_font = pygame.font.SysFont("consolas", 14)
+                bubble_font = _get_font("consolas", 14)
                 bubble_text = bubble_font.render("for HackClub Mississauga", True, WHITE)
                 bw = bubble_text.get_width() + 16
                 bh = bubble_text.get_height() + 10
@@ -4439,11 +4887,14 @@ async def play_game(debug=False):
             screen.fill(BLACK)
             screen.blit(shifted, (shake_x, shake_y))
 
-        screen.blit(vignette, (0, 0))
-
         if not cave_mode:
             npc.draw_dialogue(screen)
             gate_guard.draw_dialogue(screen)
+            for v in villagers:
+                v.draw_dialogue(screen)
+        else:
+            for v in cave_lore_npcs:
+                v.draw_dialogue(screen)
 
         if not any_talking:
             draw_hud(player, game_start_time, cave_mode=cave_mode,
@@ -4456,7 +4907,7 @@ async def play_game(debug=False):
             upgrade_table.draw_menu(screen, cave_xp)
 
         if wave_announce_timer > 0 and cave_mode:
-            announce_font = pygame.font.SysFont("georgia", 36, bold=True)
+            announce_font = _get_font("georgia", 36, bold=True)
             wave_text = f"WAVE {to_roman(cave_wave)}"
             announce = announce_font.render(wave_text, True, (200, 60, 60))
             a = min(255, wave_announce_timer * 4) if wave_announce_timer < 60 else 255
@@ -4467,7 +4918,38 @@ async def play_game(debug=False):
             depth_text.set_alpha(a)
             screen.blit(depth_text, (WIDTH // 2 - depth_text.get_width() // 2, HEIGHT // 3 + 50))
 
-        if fade_alpha > 0:
+        # Depth descend animation text
+        if depth_descend_timer > 0:
+            depth_descend_timer -= 1
+            _da = 255
+            if depth_descend_timer > 60:
+                _da = int((90 - depth_descend_timer) / 30.0 * 255)
+            elif depth_descend_timer < 30:
+                _da = int(depth_descend_timer / 30.0 * 255)
+            _df1 = _get_font("consolas", 20, bold=True)
+            _df2 = _get_font("consolas", 38, bold=True)
+            _ds1 = _df1.render("DESCENDING", True, (180, 160, 210))
+            _ds2 = _df2.render(f"DEPTH  {cave_depth}", True, (220, 200, 255))
+            _ds1.set_alpha(_da)
+            _ds2.set_alpha(_da)
+            screen.blit(_ds1, (WIDTH // 2 - _ds1.get_width() // 2, HEIGHT // 2 - 50))
+            screen.blit(_ds2, (WIDTH // 2 - _ds2.get_width() // 2, HEIGHT // 2 - 10))
+
+        # Pause overlay
+        if paused:
+            _po = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            _po.fill((0, 0, 0, 170))
+            screen.blit(_po, (0, 0))
+            _pf1 = _get_font("consolas", 52, bold=True)
+            _pf2 = _get_font("consolas", 22)
+            _pt1 = _pf1.render("PAUSED", True, (220, 210, 200))
+            _pt2 = _pf2.render("ESC  —  RESUME", True, (180, 170, 160))
+            _pt3 = _pf2.render("Q  —  QUIT TO MENU", True, (180, 170, 160))
+            screen.blit(_pt1, (WIDTH // 2 - _pt1.get_width() // 2, HEIGHT // 2 - 90))
+            pygame.draw.line(screen, (80, 70, 65),
+                (WIDTH // 2 - 120, HEIGHT // 2 - 12), (WIDTH // 2 + 120, HEIGHT // 2 - 12), 1)
+            screen.blit(_pt2, (WIDTH // 2 - _pt2.get_width() // 2, HEIGHT // 2))
+            screen.blit(_pt3, (WIDTH // 2 - _pt3.get_width() // 2, HEIGHT // 2 + 34))
             fade_surf = pygame.Surface((WIDTH, HEIGHT))
             fade_surf.fill(BLACK)
             fade_surf.set_alpha(fade_alpha)
@@ -4622,6 +5104,25 @@ async def agartha_ending():
         _pfr_rect.midbottom = (WIDTH // 2, _player_y)
         screen.blit(_pfr, _pfr_rect)
 
+        # "YOU MADE IT TO AGARTHA" — appears once the player is in frame
+        if 80 <= _fall_frame <= 420:
+            _ag_title_alpha = 255
+            if _fall_frame < 140:
+                _ag_title_alpha = int((_fall_frame - 80) / 60.0 * 255)
+            elif _fall_frame > 360:
+                _ag_title_alpha = int((420 - _fall_frame) / 60.0 * 255)
+            _ag_f1 = _get_font("consolas", 44, bold=True)
+            _ag_f2 = _get_font("consolas", 20)
+            _ag_t1 = _ag_f1.render("YOU MADE IT TO AGARTHA", True, (255, 255, 255))
+            _ag_t2 = _ag_f2.render("The world below the world.", True, (200, 240, 200))
+            _ag_t1.set_alpha(_ag_title_alpha)
+            _ag_t2.set_alpha(_ag_title_alpha)
+            _ag_shadow = _ag_f1.render("YOU MADE IT TO AGARTHA", True, (30, 120, 50))
+            _ag_shadow.set_alpha(min(180, _ag_title_alpha))
+            screen.blit(_ag_shadow, (WIDTH // 2 - _ag_t1.get_width() // 2 + 2, HEIGHT // 4 + 2))
+            screen.blit(_ag_t1, (WIDTH // 2 - _ag_t1.get_width() // 2, HEIGHT // 4))
+            screen.blit(_ag_t2, (WIDTH // 2 - _ag_t2.get_width() // 2, HEIGHT // 4 + 58))
+
         pygame.display.flip()
         _clock.tick(FPS)
         await asyncio.sleep(0)
@@ -4665,7 +5166,7 @@ async def agartha_ending():
         _sr = _sc_h / _fh2
         _sc_f.append(pygame.transform.smoothscale(_f, (int(_fw2 * _sr), _sc_h)))
 
-    _dream_font = pygame.font.SysFont("georgia", 22, bold=True)
+    _dream_font = _get_font("georgia", 22, bold=True)
     _dream_surf = _dream_font.render("It was all a dream?", True, (230, 230, 200))
     _px_beside  = _bed_x + 235
 
@@ -4688,7 +5189,7 @@ async def agartha_ending():
             _bi_w = int(_bed_img.get_width() * _bi_h / _bed_img.get_height())
             _bi = pygame.transform.smoothscale(_bed_img, (_bi_w, _bi_h))
             _bi_r = _bi.get_rect()
-            _bi_r.midbottom = (_bed_x + 100, _ry + _rh - 80)
+            _bi_r.midbottom = (_bed_x + 100, _ry + _rh - 50)
             screen.blit(_bi, _bi_r)
         else:
             pygame.draw.rect(screen, (48, 36, 26), (_bed_x - 4, _bed_y - 4, 212, 76), border_radius=4)
@@ -4720,7 +5221,7 @@ async def agartha_ending():
         _clock.tick(FPS)
         await asyncio.sleep(0)
 
-    for _hi in range(220):
+    for _hi in range(480):
         for _ev in pygame.event.get():
             if _ev.type == pygame.QUIT:
                 pygame.quit(); sys.exit()
